@@ -91,3 +91,10 @@ export async function fileDigest(data: Blob): Promise<string> {
 
 /** Append without dropping earlier selections; name/size/time are not proof of duplicate content. */
 export function appendSelection<T extends {size:number}>(previous:readonly T[],added:readonly T[]):{files:T[];error:string|null}{const files=[...previous,...added];const error=validateFileSelection(files);return {files:error?[...previous]:files,error};}
+
+/** Only accept DropMesh room codes or trusted DropMesh invite URLs, never navigate to QR contents. */
+export function codeFromScannedQr(raw:string,currentOrigin:string):string|null {
+ const text=raw.trim();if(text.length>2048)return null;
+ if(isValidCode(text.toUpperCase()))return text.toUpperCase();
+ try{const url=new URL(text);const origins=new Set([currentOrigin,'https://dropmesh-hyn9.vercel.app','https://dropmesh-eight.vercel.app']);if(!origins.has(url.origin)||url.username||url.password||url.pathname!=='/'||url.search)return null;const params=new URLSearchParams(url.hash.slice(1));if([...params.keys()].length!==1)return null;return codeFromHash(url.hash);}catch{return null;}
+}

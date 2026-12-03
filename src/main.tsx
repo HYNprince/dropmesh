@@ -17,6 +17,7 @@ import {writeZip} from './lib/zip';
 import {jpegPrivacy} from './lib/shield';
 import { Vault } from './Vault';
 import { CameraLink } from './CameraLink';
+import { QrScanner } from './QrScanner';
 import { makeSpaceKey, validSpaceKey, spaceId, spaceProof, equalProof } from './lib/space';
 import {devicePair,signDevice,verifyDevice} from './lib/deviceIdentity';
 import './style.css';
@@ -606,6 +607,7 @@ function App() {
     };
   }
   function start(mode: 'create' | 'join' | 'tap' | 'space-host' | 'space-join', code?: string, personalKey?:string) {
+    setScanOpen(false);setScanned(false);
     const configError = validateSignalUrl();
     if (configError) { setError(configError); setStatus('idle'); return; }
     if (mode === 'join' && (!code || !isValidCode(code))) { setError('Enter a valid 8-character pairing code (12-character legacy codes accepted).'); return; }
@@ -907,6 +909,8 @@ function App() {
   }
   const [copied, setCopied] = useState<'code' | 'link' | null>(null);
   const [qrOpen, setQrOpen] = useState(false);
+  const [scanOpen,setScanOpen]=useState(false);
+  const [scanned,setScanned]=useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const uploadBusy = ['hashing', 'offered', 'sending', 'receiving', 'verifying', 'awaiting'].includes(transfer);
@@ -994,9 +998,10 @@ function App() {
               <button className="mainbtn comic-button" onClick={() => start('create')}><span><Zap size={18} fill="currentColor"/> Create room</span><ArrowRight size={22}/></button>
               <div className="or"><span/> Join with a code <span/></div>
               <form className="join" onSubmit={e => { e.preventDefault(); if (isValidCode(input)) start('join', input); }}>
-                <input aria-label="8-character pairing code" placeholder="Enter pairing code" value={input} maxLength={LEGACY_ROOM_LENGTH} onChange={e => setInput(e.target.value.toUpperCase().replace(/[^A-Z2-9]/g, ''))} spellCheck={false} autoComplete="off"/>
+                <input aria-label="8-character pairing code" placeholder="Enter pairing code" value={input} maxLength={LEGACY_ROOM_LENGTH} onChange={e => {setScanned(false);setInput(e.target.value.toUpperCase().replace(/[^A-Z2-9]/g, ''));}} spellCheck={false} autoComplete="off"/>
                 <button className="join-btn" type="submit" aria-label="Join room" disabled={!isValidCode(input)}><ArrowRight size={21}/></button>
               </form>
+              <button className="scan-join" type="button" onClick={()=>setScanOpen(true)}><ScanLine size={19}/> Scan QR code</button>{scanned&&<p className="scan-confirm" role="status">QR scanned. Check the room code and tap Join.</p>}
               <div className="little-note"><LockKeyhole size={16}/> Keep your room code private. Treat it like a one-time password.</div><details className="direct-pair"><summary>Direct pairing / server unavailable</summary><p>Exchange private invitation and response text using a trusted messaging channel. Both devices must be online. This does not bypass network restrictions.</p><button className="mini-action" onClick={()=>void manualHost()}>Create direct invitation</button><textarea aria-label="Paste direct invitation" placeholder="Paste invitation from your other device" value={manualIn} maxLength={40000} onChange={e=>setManualIn(e.target.value)}/><button className="mini-action" disabled={!manualIn.trim()} onClick={()=>void manualJoin()}>Create response</button></details>
             </div> : <div className="active">
               {room && <><div className="roomlabel">YOUR SECRET ROOM CODE <span>DON'T SHARE PUBLICLY</span></div>
@@ -1094,6 +1099,7 @@ function App() {
       </div>
     </main>
     <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.9 · BETA · PRIVATE INVITES</span></footer>
+    {scanOpen&&status==='idle'&&<QrScanner onClose={()=>setScanOpen(false)} onScan={code=>{setInput(code);setScanned(true);setScanOpen(false);setError('')}}/>}
     {qrOpen && qr && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setQrOpen(false); }}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Enlarged QR pairing code"><div className="modal-header"><span>Pair your device</span><button onClick={() => setQrOpen(false)} aria-label="Close QR code"><X size={21}/></button></div><img src={qr} alt="Large QR code for pairing"/><p>Anyone with this code can attempt to join. Only share privately.</p><button className="mainbtn comic-button" onClick={() => void copyValue(pairLink, 'link')}>{copied === 'link' ? <Check size={19}/> : <Copy size={19}/>} {copied === 'link' ? 'LINK COPIED!' : 'COPY INVITE LINK'}</button></div>
     </div>}

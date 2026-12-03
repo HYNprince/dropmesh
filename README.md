@@ -16,3 +16,6 @@ No always-online hosted gallery, background phone backup, simultaneous multi-pee
 
 ## Development
 Node 22.16+, npm ci, npm run signal, npm run dev, npm test. See DEPLOY.md for existing service configuration. Production builds require existing VITE_SIGNAL_URL, no credentials in VITE_ variables.
+
+### In-app QR reader
+Scan an existing DropMesh pairing QR with your camera or choose an image/screenshot. jsQR is bundled locally, so camera images are not sent to a third-party service. Supports both production origins and the current page origin, accepts 8/12-character room codes, never opens arbitrary URLs, and requires explicit Join. Camera stops on scan, dismiss or backgrounding. Device permission and camera testing are still required.
