@@ -1,0 +1,3 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {encodePair,parsePair} from '../src/lib/manualPair.ts';
+const now=Date.now(),p={version:1,id:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',expires:now+300000,type:'offer',sdp:'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 AA:BB\r\n'};
+test('direct packets roundtrip and expire, reject incorrect type',()=>{assert.deepEqual(parsePair(encodePair(p),'offer',now),p);assert.throws(()=>parsePair(encodePair(p),'answer',now));assert.throws(()=>parsePair(encodePair(p),'offer',now+301000));assert.throws(()=>parsePair('x'.repeat(40001),'offer',now));});

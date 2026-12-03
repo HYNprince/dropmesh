@@ -12,6 +12,7 @@ import {
   type FileMeta,
 } from './lib/protocol';
 import { DiskSink } from './lib/disk';
+import {encodePair,parsePair,gatherIce,type PairPacket} from './lib/manualPair';
 import {writeZip} from './lib/zip';
 import {jpegPrivacy} from './lib/shield';
 import { Vault } from './Vault';
@@ -56,6 +57,10 @@ function App() {
   const [view, setView] = useState<'transfer' | 'vault'>('transfer');
   const [zipBusy,setZipBusy]=useState(false);
   const [shieldBusy,setShieldBusy]=useState(false);
+  const [manual,setManual]=useState<'host'|'guest'|''>('');
+  const [manualIn,setManualIn]=useState(''),[manualOut,setManualOut]=useState(''),[manualBusy,setManualBusy]=useState(false);
+  const manualRef=useRef<{id:string;expires:number;role:'host'|'guest'}|null>(null);
+  const [cleanNote,setCleanNote]=useState('');
   const [shieldNote,setShieldNote]=useState('');
   const [history,setHistory]=useState<{name:string;size:number;at:number;direction:string}[]>([]);
   const [rememberHistory,setRememberHistory]=useState(()=>{try{return localStorage.getItem('dropmesh-history-enabled')==='yes'}catch{return false}});
@@ -166,6 +171,11 @@ function App() {
       if(writer)await writer.close();else{const url=URL.createObjectURL(new Blob(parts,{type:'application/zip'}));const a=document.createElement('a');a.href=url;a.download='dropmesh-files.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);}
     }catch(e){if(writer)await writer.abort().catch(()=>{});if(!(e instanceof Error&&e.name==='AbortError'))setError(e instanceof Error?e.message:'ZIP export failed');}finally{setZipBusy(false);}
   }
+  async function scanDuplicates(){
+    if(shieldBusy||batch.current||outbound.current||inbound.current)return;setShieldBusy(true);setCleanNote('');
+    try{const snapshot=[...selected],seen=new Set<string>(),unique:File[]=[];let bytes=0,count=0;for(const f of snapshot){const digest=f.size+':'+await fileDigest(f);if(seen.has(digest)){count++;bytes+=f.size;}else{seen.add(digest);unique.push(f);}}setCleanNote(count+' identical selected copies · '+humanSize(bytes)+' avoidable transfer data.');if(count&&window.confirm('Remove '+count+' duplicate copies from this selection only? Original files are untouched.'))setSelected(prev=>prev.length===snapshot.length&&prev.every((f,i)=>f===snapshot[i])?unique:prev);}
+    catch(e){setCleanNote(e instanceof Error?e.message:'Scan failed');}finally{setShieldBusy(false);}
+  }
   async function scanPrivacy(strip:boolean){
     if(shieldBusy||batch.current||outbound.current||inbound.current)return;
     setShieldBusy(true);setShieldNote('');try{let count=0,unsupported=0;const next:File[]=[];
@@ -236,6 +246,7 @@ function App() {
   }
   function resetIdentity(){trustedAuto.current=false;setTrusted(false);setDeviceIdentity(null);setPreview(null);setPreviewPending('');previewRequest.current='';}
   function cleanup() {
+    manualRef.current=null;setManual('');setManualIn('');setManualOut('');setManualBusy(false);
     setSignalNote('');resetIdentity();spaceAuth.current=null;setSpaceMode('');setSpaceVerified(false);setCatalog([]);hostFiles.current.clear();setHostCount(0);
     peerDisk.current=false;
     setTapState('off');setChallenge('');setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
@@ -281,6 +292,28 @@ function App() {
     if (ws.current?.readyState === WebSocket.OPEN) {
       ws.current.send(JSON.stringify({ type: 'signal', data }));
     }
+  }
+  function manualExpiry(peer:RTCPeerConnection,expires:number){
+    if(peerTimer.current)clearTimeout(peerTimer.current);
+    peerTimer.current=setTimeout(()=>{if(pc.current===peer&&dc.current?.readyState!=='open'){cleanup();setStatus('idle');setError('Direct pairing expired. Create a fresh invitation.');}},Math.max(0,expires-Date.now()));
+  }
+  async function manualHost(){
+    if(status!=='idle')return;cleanup();setRoom('');setError('');setManual('host');setManualBusy(true);setStatus('pairing');
+    const session={id:crypto.randomUUID(),expires:Date.now()+300000,role:'host' as const};manualRef.current=session;
+    try{const peer=initializePeer();configureChannel(peer.createDataChannel('dropmesh-v2',{ordered:true}));manualExpiry(peer,session.expires);await peer.setLocalDescription(await peer.createOffer());await gatherIce(peer);if(manualRef.current!==session||pc.current!==peer)return;if(!peer.localDescription)throw Error('Could not create invitation');setManualOut(encodePair({version:1,id:session.id,expires:session.expires,type:'offer',sdp:peer.localDescription.sdp}));setStatus('waiting');}
+    catch(e){if(manualRef.current===session){cleanup();setStatus('idle');setError(e instanceof Error?e.message:'Direct pairing failed');}}finally{if(manualRef.current===session)setManualBusy(false);}
+  }
+  async function manualJoin(){
+    if(status!=='idle')return;let packet:PairPacket;try{packet=parsePair(manualIn,'offer')}catch(e){setError((e as Error).message);return;}
+    cleanup();setRoom('');setError('');setManual('guest');setManualBusy(true);setStatus('pairing');
+    const session={id:packet.id,expires:packet.expires,role:'guest' as const};manualRef.current=session;
+    try{const peer=initializePeer();manualExpiry(peer,session.expires);await peer.setRemoteDescription({type:'offer',sdp:packet.sdp});await peer.setLocalDescription(await peer.createAnswer());await gatherIce(peer);if(manualRef.current!==session||pc.current!==peer)return;if(!peer.localDescription)throw Error('Could not create response');setManualOut(encodePair({version:1,id:session.id,expires:session.expires,type:'answer',sdp:peer.localDescription.sdp}));}
+    catch(e){if(manualRef.current===session){cleanup();setStatus('idle');setError(e instanceof Error?e.message:'Direct pairing failed');}}finally{if(manualRef.current===session)setManualBusy(false);}
+  }
+  async function manualFinish(){
+    const session=manualRef.current,peer=pc.current;if(!session||session.role!=='host'||!peer||manualBusy)return;setManualBusy(true);
+    try{const p=parsePair(manualIn,'answer');if(p.id!==session.id||p.expires!==session.expires)throw Error('Response belongs to another invitation');await peer.setRemoteDescription({type:'answer',sdp:p.sdp});if(manualRef.current===session&&dc.current?.readyState!=='open'){setStatus('pairing');setManualIn('');setManualOut('');}}
+    catch(e){setError(e instanceof Error?e.message:'Invalid response');}finally{if(manualRef.current===session)setManualBusy(false);}
   }
   function initializePeer(): RTCPeerConnection {
     pc.current?.close();
@@ -438,7 +471,7 @@ function App() {
   }
   function handleControl(message: Control) {
     if(message.type==='space-ready'&&spaceAuth.current){spaceAuth.current.remoteReady=true;announceSpace();return;}
-    if(spaceAuth.current && !spaceAuth.current.verified){
+    if(spaceAuth.current && !spaceAuth.current.announced){
       if(message.type==='space-proof'&&typeof message.proof==='string')void verifySpace(message.proof);
       return;
     }
@@ -551,6 +584,7 @@ function App() {
         }catch{setError('Could not authenticate personal device');channel.close();}
         return;
       }
+      setManualIn('');setManualOut('');setManualBusy(false);
       setStatus('connected');
       channel.send(JSON.stringify({type:'hello',name:nameRef.current,diskBlocks:!!navigator.storage?.getDirectory}));
       setError('');
@@ -563,6 +597,7 @@ function App() {
     };
     channel.onerror = () => setError('Data channel error');
     channel.onmessage = e => {
+      if(channel!==dc.current)return;
       if (typeof e.data === 'string') {
         if (e.data.length > 32000) return;
         try { const parsed: unknown = JSON.parse(e.data); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) handleControl(parsed as Control); }
@@ -613,7 +648,7 @@ function App() {
           ws.current=null;retryTimer.current=setTimeout(connect,3000);return;
         }
         setSignalNote('');
-        if(!opened){cleanup();setStatus('idle');setError('Existing WebSocket server is unreachable. Its address is already configured; the hosting service may be offline.');return;}
+        if(!opened){cleanup();setStatus('idle');setError('Room server unavailable. Use Direct pairing below Create room to exchange an invitation and response.');return;}
         setStatus(s=>s==='connected'?s:'idle');
         setError(previous=>previous||'Signaling disconnected; restart pairing if needed.');
       };
@@ -780,7 +815,7 @@ function App() {
     try {
       const sha256 = await fileDigest(file);
       if (cancelled.current || batch.current !== current || dc.current?.readyState !== 'open') return;
-      if (outbound.current || inbound.current) return;
+      if (outbound.current || inbound.current) {setTransfer('');return;}
       if(skipDuplicates && batchDigests.current.has(sha256+':'+file.size)){
         markQueue(index,'duplicate',0);current.done.add(index);current.next++;current.busy=false;
         setError('Skipped an identical file already verified in this batch: '+file.name);
@@ -812,7 +847,7 @@ function App() {
   }
   function offerFiles(){if(status==='connected')beginBatch(selected);}
   function beginBatch(files:File[]) {
-    if (!files.length || batch.current || outbound.current || inbound.current || dc.current?.readyState !== 'open' || (spaceAuth.current&&!spaceAuth.current.verified)) return;
+    if (!files.length || shieldBusy || batch.current || outbound.current || inbound.current || dc.current?.readyState !== 'open' || (spaceAuth.current&&!spaceAuth.current.announced)) return;
     const problem = validateFileSelection(files);
     if (problem) { setError(problem); return; }
     cancelled.current = false;
@@ -853,7 +888,7 @@ function App() {
     void offerNextFile();
   }
   const statusLabels: Record<Status, string> = {
-    idle: 'Not connected', connecting: 'Connecting to signaling server', waiting: 'Waiting for another device',
+    idle: 'Not connected', connecting: 'Connecting to pairing service', waiting: 'Waiting for another device',
     pairing: 'Establishing encrypted channel', connected: 'Encrypted data channel active', disconnected: 'Peer disconnected',
   };
   const transferLabels: Record<Exclude<Transfer, ''>, string> = {
@@ -900,7 +935,7 @@ function App() {
       </a>
       <nav className="topright" aria-label="Main navigation">
         <button className={"view-tab "+(view==='transfer'?'active-tab':'')} onClick={()=>setView('transfer')}>Transfers</button><button className={"view-tab "+(view==='vault'?'active-tab':'')} onClick={()=>setView('vault')}>Private gallery</button>
-        <span className="version">V0.8 <Star size={13} fill="currentColor"/></span>
+        <span className="version">V0.9 <Star size={13} fill="currentColor"/></span>
       </nav>
     </header>
 
@@ -925,7 +960,7 @@ function App() {
           <div className="art-trail"><span>•</span><span>•</span><span>•</span><span>➜</span></div>
           <div className="art-device phone"><span className="phone-notch"/><div className="phone-inner"><CheckCircle2 size={44} strokeWidth={2.8}/><span>GOT IT!</span></div><span className="phone-home"/></div>
           <span className="comic-bubble bubble-down">DROP!</span>
-          <div className="art-sticker">5 GiB<small>TRANSFER PILOT</small></div>
+          <div className="art-sticker">4K<small>ORIGINAL FILES</small></div>
         </div>
       </section>
 
@@ -940,7 +975,7 @@ function App() {
         <div className="radar-actions"><label>Device name <input maxLength={40} value={localName} onChange={e=>{setLocalName(e.target.value);if(status==='connected')sendControl({type:'hello',name:e.target.value,diskBlocks:!!navigator.storage?.getDirectory});}}/></label><button disabled={status!=='idle'} onClick={()=>void beginTap()}><Radio size={17}/> DropTap (experimental)</button></div>
         {tapState!=='off'&&<div className="tap-box" role="status">{tapState==='arming'?'Connecting to pairing service…':tapState==='armed'?'On both phones, enable DropTap and gently touch them together. Matching is experimental.':<><strong>Compare this code on both screens: {challenge}</strong><p>Only confirm if you recognize the other device and the codes match. This is not cryptographic identity verification.</p><button disabled={tapState==='confirmed'} onClick={confirmPhysicalTap}>{tapState==='confirmed'?'Waiting for other device…':'Codes match — connect'}</button></>}<button onClick={leave}>Cancel</button></div>}
       </section>
-      <section className="device-radar personal-space"><div className="radar-head"><div><span className="micro-label">PERSONAL CLOUD / DEVICE SPACE</span><h2>Your own devices. One key.</h2><p>Access explicitly shared files from an online device, without an account or server file storage.</p></div><LockKeyhole size={26}/></div>
+      <section className="device-radar personal-space"><div className="radar-head"><div><span className="micro-label">PERSONAL DEVICE SPACE</span><h2>Your own devices. One key.</h2><p>Access selected files on your online device. No account or remote cloud storage.</p></div><LockKeyhole size={26}/></div>
         {status==='idle'&&<><div className="space-key-row"><input type="password" aria-label="Permanent personal access key" autoComplete="off" value={spaceKey} onChange={e=>setSpaceKey(e.target.value)} placeholder="Enter permanent personal key"/><button className="mini-action" onClick={()=>setSpaceKey(makeSpaceKey())}>Generate key</button><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void navigator.clipboard.writeText(spaceKey).catch(()=>setError('Copy failed.'))}>Copy key</button></div><p className="vault-note">Back up your key somewhere safe before connecting. This is a separate 256-bit key, not the short room code. No key recovery.</p><div className="selection-tools media-tools"><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void connectSpace('host')}>Host my device</button><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void connectSpace('guest')}>Access my device</button></div></>}
         {spaceMode==='host'&&<><p>{spaceVerified?'Personal device authenticated.':'Keep this host tab open. Waiting for your other device.'}</p><input ref={spacePicker} type="file" multiple hidden onChange={e=>{chooseHostFiles(Array.from(e.target.files||[]));e.target.value=''}}/><div className="media-tools"><button className="mini-action" onClick={()=>spacePicker.current?.click()}>Choose files for remote access ({hostCount})</button><button className="mini-action" onClick={()=>{hostFiles.current.clear();setHostCount(0);if(spaceVerified)publishCatalog()}}>Stop sharing catalog</button></div></>}
         {spaceMode==='guest'&&<><p>{spaceVerified?'Personal device authenticated.':'Connecting to your online device…'}</p>{spaceVerified&&catalog.length===0&&<p>No files have been shared by the host.</p>}{catalog.map(f=><div className="batch-row" key={f.id}><span>{f.name} · {humanSize(f.size)}{preview?.id===f.id&&<img className="remote-preview" src={preview.src} alt="Remote photo preview"/>}</span><button className="mini-action" onClick={()=>{previewRequest.current=f.id;setPreviewPending(f.id);setPreview(null);sendControl({type:'space-preview-request',id:f.id});setTimeout(()=>{if(previewRequest.current===f.id){previewRequest.current='';setPreviewPending('');}},10000)}}>{previewPending===f.id?'Loading…':'Preview photo'}</button><button className="mini-action" disabled={!!inbound.current||!!outbound.current||!!batch.current} onClick={()=>sendControl({type:'space-get',id:f.id})}>Request download</button></div>)}</>}
@@ -962,7 +997,7 @@ function App() {
                 <input aria-label="8-character pairing code" placeholder="Enter pairing code" value={input} maxLength={LEGACY_ROOM_LENGTH} onChange={e => setInput(e.target.value.toUpperCase().replace(/[^A-Z2-9]/g, ''))} spellCheck={false} autoComplete="off"/>
                 <button className="join-btn" type="submit" aria-label="Join room" disabled={!isValidCode(input)}><ArrowRight size={21}/></button>
               </form>
-              <div className="little-note"><LockKeyhole size={16}/> Keep your room code private. Treat it like a one-time password.</div>
+              <div className="little-note"><LockKeyhole size={16}/> Keep your room code private. Treat it like a one-time password.</div><details className="direct-pair"><summary>Direct pairing / server unavailable</summary><p>Exchange private invitation and response text using a trusted messaging channel. Both devices must be online. This does not bypass network restrictions.</p><button className="mini-action" onClick={()=>void manualHost()}>Create direct invitation</button><textarea aria-label="Paste direct invitation" placeholder="Paste invitation from your other device" value={manualIn} maxLength={40000} onChange={e=>setManualIn(e.target.value)}/><button className="mini-action" disabled={!manualIn.trim()} onClick={()=>void manualJoin()}>Create response</button></details>
             </div> : <div className="active">
               {room && <><div className="roomlabel">YOUR SECRET ROOM CODE <span>DON'T SHARE PUBLICLY</span></div>
                 <div className="roomcode"><span>{room}</span><button aria-label="Copy pairing code" title="Copy pairing code" onClick={() => void copyValue(room, 'code')}>{copied === 'code' ? <Check size={22}/> : <Copy size={22}/>}</button></div>
@@ -972,6 +1007,7 @@ function App() {
                 <div className="qr-instructions"><span className="qr-sticker">PAIRING QR</span><strong><Smartphone size={16}/> Add your second device</strong><p>Scan the QR to fill the code, then tap Join. For phones, you'll need a deployed HTTPS URL.</p><button className="copy-link" onClick={() => void shareInvite()}>{copied === 'link' ? <Check size={15}/> : <Copy size={15}/>} {copied === 'link' ? 'COPIED!' : 'SHARE INVITE'}</button></div>
               </div>}
               <div className={'connection ' + (status === 'connected' ? 'connected' : '')}><span className="statusdot"/><div><strong>{status === 'connected' ? 'Devices connected' : statusLabels[status]}</strong><small>{status === 'connected' ? 'Your peer-to-peer channel is ready to send.' : 'Keep this tab open while pairing.'}</small></div></div>
+              {manual&&status!=='connected'&&<div className="direct-pair"><p>{manualBusy?'Preparing direct connection…':manual==='host'?'Copy the invitation to your other device, then paste its response below.':'Copy your response to the device that created the invitation.'} Invitation expires after five minutes.</p>{manualOut&&<><textarea readOnly aria-label="Direct pairing packet" value={manualOut}/><button className="mini-action" onClick={()=>void navigator.clipboard.writeText(manualOut).catch(()=>setError('Select the text and copy manually.'))}>Copy {manual==='host'?'invitation':'response'}</button></>}{manual==='host'&&manualOut&&<><textarea aria-label="Paste direct response" placeholder="Paste response" value={manualIn} maxLength={40000} onChange={e=>setManualIn(e.target.value)}/><button className="mini-action" disabled={manualBusy||!manualIn.trim()} onClick={()=>void manualFinish()}>Connect directly</button></>}</div>}
               {signalNote&&<p className="file-hint" role="status">{signalNote}</p>}<button className="textbtn" onClick={leave}><X size={16}/> {status==='connecting'?'CANCEL CONNECTION':'LEAVE ROOM'}</button>
             </div>}
           </section>
@@ -999,9 +1035,10 @@ function App() {
               {selected.map((file, index) => <div key={index}><span className="selected-file"><MediaThumb file={file}/><span>{index + 1}. {file.name}</span></span><span>{humanSize(file.size)} <button type="button" className="mini-action" disabled={uploadBusy||shieldBusy||!!batch.current||!!inbound.current} aria-label={'Remove '+file.name} onClick={()=>setSelected(prev=>prev.filter((_,i)=>i!==index))}><X size={15}/></button></span></div>)}
               <div className="selection-tools"><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Add more photos or videos</button><button type="button" className="mini-action" disabled={uploadBusy||shieldBusy||!!batch.current} onClick={()=>setSelected([])}>Clear selection</button></div>
             </div>}
+            {selected.length>1&&<div className="privacy-tools"><strong>DropClean / Duplicate scan</strong><p>Compare selected file content, then remove repeated selections only. Never deletes originals.</p><button className="mini-action" disabled={shieldBusy||uploadBusy||!!batch.current} onClick={()=>void scanDuplicates()}>Scan identical files</button>{cleanNote&&<p role="status">{cleanNote}</p>}</div>}
             {selected.length>0&&<div className="privacy-tools"><strong>DropShield / JPEG privacy</strong><p>Inspect JPEG metadata or remove EXIF/XMP/IPTC segments before sharing. No pixel re-encoding; orientation may change. Other formats are not inspected. Folder selection sends individual files, not directory structure.</p><button className="mini-action" disabled={shieldBusy||uploadBusy||!!batch.current} onClick={()=>void scanPrivacy(false)}>Inspect metadata</button><button className="mini-action" disabled={shieldBusy||uploadBusy||!!batch.current} onClick={()=>{if(window.confirm('Remove JPEG metadata from selected copies? Original files will not change. Orientation may change.'))void scanPrivacy(true)}}>Clean selected JPEGs</button>{shieldNote&&<p role="status">{shieldNote}</p>}</div>}
             <label className="option-line"><input type="checkbox" checked={skipDuplicates} disabled={uploadBusy||!!batch.current} onChange={e=>setSkipDuplicates(e.target.checked)}/> Skip identical files already verified in this batch</label>
-            <div className="filebottom"><span><ShieldCheck size={17}/> Integrity digest per file</span><span>100 files · 10 GiB batch · 5 GiB/file (pilot)</span></div>
+            <div className="filebottom"><span><ShieldCheck size={17}/> Integrity digest per file</span><span>Up to 100 files · browser storage limits apply</span></div>
             <button className="sendbtn comic-button" onClick={offerFiles} disabled={!canOffer}><span><Send size={19}/> {uploadBusy || batch.current ? 'BATCH IN PROGRESS…' : 'Send files'}</span><ArrowRight size={21}/></button>
             {queueRows.length > 0 && <div className="batch-results" aria-label="File transfer queue">
               <strong>TRANSFER QUEUE — {queueRows.filter(row => row.stage === 'verified').length}/{queueRows.length} VERIFIED</strong>
@@ -1056,7 +1093,7 @@ function App() {
       </section>
       </div>
     </main>
-    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.8 · PREVIEW · NO IDENTITY VERIFICATION</span></footer>
+    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.9 · BETA · PRIVATE INVITES</span></footer>
     {qrOpen && qr && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setQrOpen(false); }}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Enlarged QR pairing code"><div className="modal-header"><span>Pair your device</span><button onClick={() => setQrOpen(false)} aria-label="Close QR code"><X size={21}/></button></div><img src={qr} alt="Large QR code for pairing"/><p>Anyone with this code can attempt to join. Only share privately.</p><button className="mainbtn comic-button" onClick={() => void copyValue(pairLink, 'link')}>{copied === 'link' ? <Check size={19}/> : <Copy size={19}/>} {copied === 'link' ? 'LINK COPIED!' : 'COPY INVITE LINK'}</button></div>
     </div>}
