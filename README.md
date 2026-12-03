@@ -93,3 +93,8 @@ See `SECURITY.md` for release gating.
 
 ## Fusion UI preview
 Restores the original DropMesh hero, illustrations, typography and pastel neo-brutalist identity; integrates the real connected-device radar, experimental DropTap, multi-file queue, clipboard, local encrypted vault and adaptive dark styling. The gallery remains browser-local. No paid services added. Main is unchanged.
+
+## v0.6 media workflow preview
+- Append files across repeated picker openings and drag/drop; remove individual selections. Up to 100 files, 5 GiB per file, 10 GiB selected batch are protocol targets, not tested mobile capacity. Browser disk quotas apply. Small-file memory budget remains 200 MiB; download and remove temporary copies to reclaim it. Never delete originals based on receiver-reported receipts alone.
+- Short room codes: new signaling server creates 8-character codes, five-minute waiting-room TTL, 15 join attempts/min/IP. Frontend also accepts legacy 12-character codes while the server is upgraded. Server upgrade is REQUIRED for new codes and DropTap. No change to long-term cryptographic key design.
+- File requests, opt-in session-only auto-accept, within-batch content duplicate skipping, receiver-reported verification receipt, web app manifest. Browser install eligibility varies; no offline transfer support. Permanent cloud gallery, persisted trusted devices, cross-network TURN and checkpoint resume are still pending.

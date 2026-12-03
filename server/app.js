@@ -3,8 +3,8 @@ import http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const ROOM_LENGTH = 12; // ~60 bits of bearer-secret entropy
-const ROOM_TTL_MS = 10 * 60_000;
+const ROOM_LENGTH = 8; // 40 bits; short-lived, rate-limited bearer secret
+const ROOM_TTL_MS = 5 * 60_000;
 const HEARTBEAT_MS = 30_000;
 const TAP_WINDOW = 1800;
 const TAP_CONFIRM_MS = 25_000;
@@ -45,6 +45,7 @@ export function createSignalingServer({
   const clients = new Map();
   const ipSockets = new Map();
   const attempts = new Map();
+  const joinAttempts = new Map();
   const armed = new Map();
   const matches = new Map();
   const server = http.createServer((req, res) => {
@@ -199,6 +200,9 @@ export function createSignalingServer({
       if (msg.type === 'join') {
         clearTap(ws);
         if (clients.has(ws)) return reply(ws, { type: 'error', message: 'Leave your room first' });
+        const joinWindow=joinAttempts.get(ip)||{count:0,startedAt:Date.now()};
+        joinAttempts.set(ip,joinWindow);
+        if(!rate(joinWindow,Date.now(),15))return reply(ws,{type:'error',message:'Too many join attempts. Try again in a minute.'});
         const code = msg.room;
         if (!isValidCode(code)) return reply(ws, { type: 'error', message: 'Invalid pairing code' });
         const room = rooms.get(code);
@@ -245,6 +249,7 @@ export function createSignalingServer({
       ws.ping();
     }
     for(const [peer,a] of armed) if(a.until<now) armed.delete(peer);
+    for(const [ip,info] of joinAttempts)if(now-info.startedAt>120_000)joinAttempts.delete(ip);
     for (const [ip, info] of attempts) {
       if (now - info.startedAt > 120_000) attempts.delete(ip);
     }

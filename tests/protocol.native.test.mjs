@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  codeFromHash, isValidCode, pairingUrl, parseMeta, sanitizeFileName, sha256Hex, verifyReceivedParts, MAX_FILE, MAX_BATCH_BYTES, MAX_BATCH_FILES, validateFileSelection,
+  codeFromHash, isValidCode, pairingUrl, parseMeta, sanitizeFileName, sha256Hex, verifyReceivedParts, MAX_FILE, MAX_BATCH_BYTES, MAX_BATCH_FILES, validateFileSelection, appendSelection,
 } from '../src/lib/protocol.ts';
 
 const abcDigest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
@@ -68,3 +68,6 @@ test('multi-file validation enforces file/count/total byte limits', () => {
   assert.match(validateFileSelection([{ size: -1 }]), /each file/i);
   assert.match(validateFileSelection([{ size: NaN }]), /each file/i);
 });
+
+test('new short codes and old codes remain readable during migration',()=>{assert.ok(isValidCode('ABCDEFGH'));assert.ok(isValidCode('ABCDEFGHJKLM'));assert.equal(isValidCode('ABCDEFG'),false);assert.equal(codeFromHash('#pair=ABCDEFGH'),'ABCDEFGH');});
+test('repeated picker selections append, and invalid additions preserve existing files',()=>{const a={name:'a.jpg',size:4},b={name:'b.jpg',size:5};assert.deepEqual(appendSelection([a],[b]),{files:[a,b],error:null});const bad=appendSelection([a],[{size:MAX_FILE+1,name:'too-large'}]);assert.ok(bad.error);assert.deepEqual(bad.files,[a]);});

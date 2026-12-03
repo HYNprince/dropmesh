@@ -1,17 +1,18 @@
 export const MEMORY_FILE_LIMIT = 100 * 1024 * 1024;
 export const MEMORY_SESSION_LIMIT = 200 * 1024 * 1024;
-export const MAX_FILE = 1024 * 1024 * 1024;
+export const MAX_FILE = 5 * 1024 * 1024 * 1024;
 export const BLOCK_SIZE = 4 * 1024 * 1024;
-export const MAX_BATCH_FILES = 20;
-export const MAX_BATCH_BYTES = 2 * 1024 * 1024 * 1024;
+export const MAX_BATCH_FILES = 100;
+export const MAX_BATCH_BYTES = 10 * 1024 * 1024 * 1024;
 export const CHUNK_SIZE = 16 * 1024;
 export const MAX_BUFFERED = 256 * 1024;
 export const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-export const ROOM_LENGTH = 12;
+export const ROOM_LENGTH = 8;
+export const LEGACY_ROOM_LENGTH = 12;
 export type FileMeta = { type: 'meta'; id: string; name: string; size: number; mime: string; sha256: string; hashMode?: 'sha256-blocks-v1' };
 
 export function isValidCode(value: string): boolean {
-  return value.length === ROOM_LENGTH && [...value].every(char => ROOM_ALPHABET.includes(char));
+  return (value.length === ROOM_LENGTH || value.length === LEGACY_ROOM_LENGTH) && [...value].every(char => ROOM_ALPHABET.includes(char));
 }
 export function parseMeta(value: unknown): FileMeta | null {
   if (!value || typeof value !== 'object') return null;
@@ -40,7 +41,7 @@ export function sanitizeFileName(name: string): string {
   return name.replace(/[\\/\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '_').trim().slice(0, 160).replace(/^_+$/, '') || 'unnamed-file';
 }
 export function humanSize(bytes: number): string {
-  return bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+  return bytes >= 1073741824 ? `${(bytes / 1073741824).toFixed(2)} GiB` : bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
 }
 export async function sha256Hex(data: Blob): Promise<string> {
   if (!globalThis.crypto?.subtle) throw new Error('SHA-256 requires a secure browser context (HTTPS or localhost).');
@@ -64,10 +65,10 @@ export function validateFileSelection(files: ReadonlyArray<{ size: number }>): s
   let total = 0;
   for (const file of files) {
     if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_FILE) {
-      return 'Each file must be no larger than 1 GiB.';
+      return 'Each file must be no larger than 5 GiB.';
     }
     total += file.size;
-    if (total > MAX_BATCH_BYTES) return 'Total batch size must be 2 GiB or less.';
+    if (total > MAX_BATCH_BYTES) return 'Total batch size must be 10 GiB or less.';
   }
   return null;
 }
@@ -85,3 +86,6 @@ export async function blockDigest(data: Blob): Promise<string> {
 export async function fileDigest(data: Blob): Promise<string> {
   return data.size > MEMORY_FILE_LIMIT ? blockDigest(data) : sha256Hex(data);
 }
+
+/** Append without dropping earlier selections; name/size/time are not proof of duplicate content. */
+export function appendSelection<T extends {size:number}>(previous:readonly T[],added:readonly T[]):{files:T[];error:string|null}{const files=[...previous,...added];const error=validateFileSelection(files);return {files:error?[...previous]:files,error};}
