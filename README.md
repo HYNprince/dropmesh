@@ -24,3 +24,5 @@ The decorative device radar has been removed; device naming and experimental Dro
 
 ## Optional cloud gallery (setup required)
 Username + generated secret, client-encrypted original files, cloud view/download/delete and exit. A separate local vault remains available. Cloud feature is disabled until the dedicated Supabase project and Vercel configuration are set up. See CLOUD_GALLERY_SETUP.md. No hosted storage is provisioned yet.
+
+Cloud project provisioned; production uses Supabase Edge Function registration. Live upload/delete and cross-device isolation still need end-to-end verification.

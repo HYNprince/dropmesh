@@ -16,7 +16,7 @@ export async function cloudSignIn(alias:string,password:string,key:CryptoKey,nam
  return {uid:data.user.id as string,token:data.access_token as string,key,name,expires:Date.now()+data.expires_in*1000};
 }
 export async function cloudCreate(alias:string,password:string){
- const r=await fetch('/api/gallery-create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({alias,password}),cache:'no-store'});
+ const r=await fetch(endpoint+'/functions/v1/gallery-create',{method:'POST',headers:{'Content-Type':'application/json',apikey:publicKey,Authorization:'Bearer '+publicKey},body:JSON.stringify({alias,password}),cache:'no-store'});
  if(!r.ok){let message='Gallery creation failed. Try Access gallery if you already created it.';try{const body=await r.json();if(typeof body.error==='string')message=body.error;}catch{}throw Error(message);}
 }
 function storagePath(s:CloudSession,path:string){return GALLERY_BUCKET+'/'+s.uid+'/'+encodeURIComponent(path);}

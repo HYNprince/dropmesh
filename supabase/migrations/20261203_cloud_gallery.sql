@@ -6,7 +6,8 @@ on conflict(id) do update set public=false,file_size_limit=excluded.file_size_li
 create table if not exists public.dropmesh_gallery_reservations(alias text primary key check(alias ~ '^[a-f0-9]{64}$'),created_at timestamptz not null default now());
 alter table public.dropmesh_gallery_reservations enable row level security;
 revoke all on public.dropmesh_gallery_reservations from anon,authenticated;
-create or replace function public.dropmesh_reserve_gallery(p_alias text) returns boolean language plpgsql security definer set search_path='' as $$
+grant select,insert on public.dropmesh_gallery_reservations to service_role;
+create or replace function public.dropmesh_reserve_gallery(p_alias text) returns boolean language plpgsql security invoker set search_path='' as $$
 begin
  if p_alias is null or p_alias !~ '^[a-f0-9]{64}$' then return false; end if;
  perform pg_catalog.pg_advisory_xact_lock(83732901);
