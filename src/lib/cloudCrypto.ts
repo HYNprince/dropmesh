@@ -26,10 +26,10 @@ export function supportedGalleryMime(m:string){return /^(image\/(jpeg|png|webp|g
 export async function objectName(key:CryptoKey,id:string,name:string,mime:string,size:number){
  const safe=name.replace(/[\\/\x00-\x1f\x7f]/g,'_').slice(0,120)||'media';
  const meta=enc.encode(JSON.stringify({name:safe,mime,size}));const encrypted=await sealGallery(key,meta.buffer,'meta:'+id);
- const out=id+'~'+b64(encrypted);if(out.length>900)throw Error('Filename too long');return out;
+ const out=id+'.'+b64(encrypted);if(out.length>900)throw Error('Filename too long');return out;
 }
 export async function readObjectName(key:CryptoKey,path:string){
- const [id,payload,...extra]=path.split('~');if(extra.length||!(/^[a-f0-9-]{36}$/).test(id)||!payload)throw Error('Unknown gallery object');
+ const [id,payload,...extra]=path.split('.');if(extra.length||!(/^[a-f0-9-]{36}$/).test(id)||!payload)throw Error('Unknown gallery object');
  const meta=JSON.parse(dec.decode(await openGallery(key,unb64(payload),'meta:'+id)));
  if(typeof meta.name!=='string'||!meta.name||meta.name.length>120||/[\\/\x00-\x1f\x7f]/.test(meta.name)||!supportedGalleryMime(meta.mime)||!Number.isSafeInteger(meta.size)||meta.size<1||meta.size>GALLERY_MAX_FILE)throw Error('Invalid media metadata');
  return {id,path,name:meta.name as string,mime:meta.mime as string,size:meta.size as number};

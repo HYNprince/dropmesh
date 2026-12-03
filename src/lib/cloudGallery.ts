@@ -11,7 +11,7 @@ async function request(path:string,token:string,options:RequestInit={}){
  return response;
 }
 export async function cloudSignIn(alias:string,password:string,key:CryptoKey,name:string){
- const r=await request('/auth/v1/token?grant_type=password',publicKey,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'dm-'+alias+'@dropmesh.invalid',password})});const data=await r.json();
+ const r=await request('/auth/v1/token?grant_type=password',publicKey,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'dm-'+alias.slice(0,48)+'@dropmesh.invalid',password})});const data=await r.json();
  if(typeof data.access_token!=='string'||!(/^[a-f0-9-]{36}$/.test(data.user?.id||''))||!Number.isFinite(data.expires_in))throw Error('Invalid cloud session');
  return {uid:data.user.id as string,token:data.access_token as string,key,name,expires:Date.now()+data.expires_in*1000};
 }
