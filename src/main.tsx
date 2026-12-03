@@ -940,12 +940,12 @@ function App() {
       </a>
       <nav className="topright" aria-label="Main navigation">
         <button className={"view-tab "+(view==='transfer'?'active-tab':'')} onClick={()=>setView('transfer')}>Transfers</button><button className={"view-tab "+(view==='vault'?'active-tab':'')} onClick={()=>setView('vault')}>Private gallery</button>
-        <span className="version">V0.9 <Star size={13} fill="currentColor"/></span>
+        <span className="version">V1.0 <Star size={13} fill="currentColor"/></span>
       </nav>
     </header>
 
     <main>
-      {view==='vault' && <section className="vault-workspace"><span className="eyebrow">PRIVATE MEDIA</span><h1>Your private gallery.</h1><CloudGallery received={receivedFiles}/><Vault received={receivedFiles}/></section>}
+      {view==='vault' && <section className="vault-workspace"><span className="eyebrow">PRIVATE MEDIA</span><h1>Your private gallery.</h1><CloudGallery received={receivedFiles}/><details className="legacy-vault"><summary>Advanced: local-only vault and backup restore</summary><p className="vault-note">This is your previous browser-only vault. Use the Cloud Gallery above for cross-device access. Existing local media is not deleted.</p><Vault received={receivedFiles}/></details></section>}
       <div hidden={view!=='transfer'}>
       <section className="hero" aria-labelledby="hero-title">
         <div className="hero-copy">
@@ -1092,7 +1092,7 @@ function App() {
       </section>
       </div>
     </main>
-    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.9 · BETA · PRIVATE INVITES</span></footer>
+    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v1.0 · BETA · PRIVATE GALLERY</span></footer>
     {scanOpen&&status==='idle'&&<QrScanner onClose={()=>setScanOpen(false)} onScan={code=>{setInput(code);setScanned(true);setScanOpen(false);setError('')}}/>}
     {qrOpen && qr && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setQrOpen(false); }}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Enlarged QR pairing code"><div className="modal-header"><span>Pair your device</span><button onClick={() => setQrOpen(false)} aria-label="Close QR code"><X size={21}/></button></div><img src={qr} alt="Large QR code for pairing"/><p>Anyone with this code can attempt to join. Only share privately.</p><button className="mainbtn comic-button" onClick={() => void copyValue(pairLink, 'link')}>{copied === 'link' ? <Check size={19}/> : <Copy size={19}/>} {copied === 'link' ? 'LINK COPIED!' : 'COPY INVITE LINK'}</button></div>
