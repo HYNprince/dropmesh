@@ -22,10 +22,10 @@ type Transfer = '' | 'hashing' | 'offered' | 'sending' | 'receiving' | 'verifyin
 type Signal = { type: 'offer' | 'answer' | 'candidate'; sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
 type ServerMessage = { type: string; room?: string; initiator?: boolean; data?: Signal; message?: string; challenge?: string };
 type Control = { type: string; id?: string } & Record<string, unknown>;
-type Outbound = { meta: FileMeta; file: File; started: boolean; index: number; acked?: number; waitingFor?: number };
+type Outbound = { meta: FileMeta; file: File; started: boolean; index: number; acked?: number; waitingFor?: number; sentBytes?:number; waitingVerified?:boolean };
 type QueueStage = 'queued' | 'hashing' | 'offered' | 'sending' | 'awaiting' | 'verified' | 'duplicate' | 'rejected' | 'failed';
 type QueueItem = { name: string; size: number; stage: QueueStage; progress: number };
-type Batch = { files: File[]; next: number; busy: boolean };
+type Batch = { files: File[]; next: number; busy: boolean; done:Set<number> };
 type ReceivedItem = { id: string; name: string; url: string; sha256: string; size: number; mime: string; blockHash: boolean; diskBacked: boolean };
 type Inbound = { meta: FileMeta; approved: boolean; parts: BlobPart[]; bytes: number; verifying: boolean; disk?: DiskSink; writing?: boolean };
 
@@ -86,6 +86,11 @@ function App() {
   const [status, setStatus] = useState<Status>('idle');
   const [error, setError] = useState('');
   const [progress, setProgress] = useState(0);
+  const [paused,setPaused]=useState(false);
+  const pauseRef=useRef(false);
+  const [rate,setRate]=useState<{bytesPerSecond:number;remaining:number}|null>(null);
+  const rateClock=useRef({time:0,bytes:0});
+  const [retryFiles,setRetryFiles]=useState<File[]>([]);
   const [transfer, setTransfer] = useState<Transfer>('');
   const [incoming, setIncoming] = useState<FileMeta | null>(null);
   const [receivedFiles, setReceivedFiles] = useState<ReceivedItem[]>([]);
@@ -147,7 +152,10 @@ function App() {
       : item));
   }
   function stopBatch() {
+    const current=batch.current;
+    if(current)setRetryFiles(current.files.filter((_,i)=>!current.done.has(i)));
     batch.current = null;
+    pauseRef.current=false;setPaused(false);setRate(null);
     setQueueRows(rows => rows.map(item =>
       ['queued', 'hashing', 'offered', 'sending', 'awaiting'].includes(item.stage)
         ? { ...item, stage: 'failed' as const }
@@ -161,7 +169,7 @@ function App() {
     inbound.current = null;
     setIncoming(null);
     setTransfer('');
-    setProgress(0);
+    setProgress(0);setRate(null);pauseRef.current=false;setPaused(false);
   }
   function cleanup() {
     spaceAuth.current=null;setSpaceMode('');setSpaceVerified(false);setCatalog([]);hostFiles.current.clear();setHostCount(0);
@@ -231,7 +239,7 @@ function App() {
   async function finishIncoming(record: Inbound) {
     if (inbound.current !== record || !record.approved || record.verifying) return;
     record.verifying = true;
-    setTransfer('verifying');
+    setRate(null);setTransfer('verifying');
     try {
       const blob = record.disk ? await record.disk.finish() : await verifyReceivedParts(record.parts, record.meta);
       if (record.disk && (blob.size !== record.meta.size || await fileDigest(blob) !== record.meta.sha256)) throw new Error('Large-file block digest or size mismatch');
@@ -264,17 +272,25 @@ function App() {
       }
     }
   }
+  function updateRate(bytes:number,total:number){
+    const now=performance.now(),elapsed=(now-rateClock.current.time)/1000;
+    if(elapsed<0.6)return;
+    const speed=Math.max(0,(bytes-rateClock.current.bytes)/elapsed);
+    setRate({bytesPerSecond:speed,remaining:speed>0?Math.max(0,(total-bytes)/speed):0});
+    rateClock.current={time:now,bytes};
+  }
   async function transmit(record: Outbound) {
     const channel = dc.current;
     if (!channel || channel.readyState !== 'open' || outbound.current !== record) return;
     setTransfer('sending');
     markQueue(record.index, 'sending', 0);
-    setProgress(0);
+    setProgress(0);setRate(null);rateClock.current={time:performance.now(),bytes:0};record.sentBytes=0;
     try {
       let offset = 0;
       let lastPct = -1;
       while (offset < record.file.size) {
         if (outbound.current !== record || cancelled.current || channel.readyState !== 'open') throw new Error('Transfer interrupted');
+        if(pauseRef.current){await new Promise(resolve=>setTimeout(resolve,120));rateClock.current={time:performance.now(),bytes:offset};continue;}
         if (channel.bufferedAmount > MAX_BUFFERED) {
           await new Promise<void>((resolve, reject) => {
             let timeout: ReturnType<typeof setTimeout>;
@@ -290,7 +306,7 @@ function App() {
         if (outbound.current !== record || channel.readyState !== 'open') throw new Error('Transfer interrupted');
         if ((record.meta.hashMode || record.meta.storageMode) && (next % BLOCK_SIZE === 0 || next === record.file.size)) record.waitingFor = next;
         channel.send(buffer);
-        offset = next;
+        offset = next;record.sentBytes=offset;updateRate(offset,record.file.size);
         const pct = Math.round(100 * offset / record.file.size);
         if (pct !== lastPct) { lastPct = pct; setProgress(pct); markQueue(record.index, 'sending', pct); }
         if (record.waitingFor === offset) {
@@ -303,6 +319,7 @@ function App() {
         }
       }
       if (outbound.current === record) {
+        record.waitingVerified=true;pauseRef.current=false;setPaused(false);setRate(null);
         setTransfer('awaiting');
         markQueue(record.index, 'awaiting', 100);
       }
@@ -385,15 +402,16 @@ function App() {
       if (out.started) return;
       out.started = true;
       void transmit(out);
-    } else if (message.type === 'reject' && out?.meta.id === id) {
+    } else if (message.type === 'reject' && out?.meta.id === id && !out.started) {
       outbound.current = null;
       markQueue(out.index, 'rejected');
       setTransfer('');
       setError('Receiver declined ' + out.meta.name + '. Continuing with the next file.');
       void offerNextFile();
-    } else if (message.type === 'verified' && out?.meta.id === id && out.started) {
+    } else if (message.type === 'verified' && out?.meta.id === id && out.started && out.sentBytes===out.meta.size) {
       outbound.current = null;
       markQueue(out.index, 'verified', 100);
+      batch.current?.done.add(out.index);setRate(null);
       batchDigests.current.add(out.meta.sha256+':'+out.meta.size);
       setVerifiedRows(prev=>[...prev,{name:out.meta.name,size:out.meta.size,digest:out.meta.sha256}]);
       setProgress(100);
@@ -418,7 +436,7 @@ function App() {
     if (record.disk && Math.floor(record.bytes / BLOCK_SIZE) !== Math.floor((record.bytes + data.byteLength - 1) / BLOCK_SIZE)) { setError('Invalid block boundary'); dc.current?.close(); return; }
     record.parts.push(data);
     record.bytes += data.byteLength;
-    setProgress(record.meta.size ? Math.round(100 * record.bytes / record.meta.size) : 100);
+    setProgress(record.meta.size ? Math.round(100 * record.bytes / record.meta.size) : 100);updateRate(record.bytes,record.meta.size);
     if (record.disk && (record.bytes % BLOCK_SIZE === 0 || record.bytes === record.meta.size)) {
       record.writing = true;
       const parts = record.parts; record.parts = [];
@@ -654,6 +672,7 @@ function App() {
     const current = batch.current;
     if (!current || current.busy || outbound.current || inbound.current || dc.current?.readyState !== 'open') return;
     if (current.next >= current.files.length) {
+      setRetryFiles(current.files.filter((_,i)=>!current.done.has(i)));
       batch.current = null;
       setTransfer('complete');
       return;
@@ -669,7 +688,7 @@ function App() {
       if (cancelled.current || batch.current !== current || dc.current?.readyState !== 'open') return;
       if (outbound.current || inbound.current) return;
       if(skipDuplicates && batchDigests.current.has(sha256+':'+file.size)){
-        markQueue(index,'duplicate',0);current.next++;current.busy=false;
+        markQueue(index,'duplicate',0);current.done.add(index);current.next++;current.busy=false;
         setError('Skipped an identical file already verified in this batch: '+file.name);
         queueMicrotask(()=>void offerNextFile());return;
       }
@@ -709,13 +728,15 @@ function App() {
     setQueueRows(files.map(file => ({
       name: file.name, size: file.size, stage: 'queued' as const, progress: 0,
     })));
-    batch.current = { files: [...files], next: 0, busy: false };
+    setRetryFiles([]);pauseRef.current=false;setPaused(false);setRate(null);
+    batch.current = { files: [...files], next: 0, busy: false,done:new Set() };
     void offerNextFile();
   }
   async function approve() {
     const record = inbound.current;
     if (!record || record.approved) return;
     record.approved = true;
+    rateClock.current={time:performance.now(),bytes:0};setRate(null);
     setIncoming(null);
     setTransfer('receiving');
     if (record.meta.hashMode || record.meta.storageMode) {
@@ -894,6 +915,7 @@ function App() {
                 <span>{row.stage.toUpperCase()} {row.progress ? row.progress + '%' : ''}</span>
               </div>)}
             </div>}
+            {retryFiles.length>0&&<div className="retry-box"><strong>{retryFiles.length} unfinished files available to retry</strong><p>Reconnect to the same recipient and retry. Completed files are skipped; an interrupted file restarts from its beginning.</p><button className="mini-action" disabled={status!=='connected'||uploadBusy||!!batch.current||!!inbound.current} onClick={()=>beginBatch(retryFiles)}>Retry unfinished files</button><button className="mini-action" onClick={()=>setRetryFiles([])}>Dismiss</button></div>}
             {status !== 'connected' && <p className="file-hint">Connect a device to begin your transfer.</p>}
           </section>
         </div>
@@ -904,6 +926,8 @@ function App() {
         {transfer && <section className={'notice progress ' + (transfer === 'complete' ? 'is-complete' : '')} role="status" aria-live="polite">
           <div className="progressHead"><div><span className="micro-label">{transfer === 'complete' ? 'TRANSFER COMPLETE' : 'TRANSFER STATUS'}</span><strong>{transferLabels[transfer]}</strong></div><span className="progressNum">{progress}%</span></div>
           <div className="progressBar" role="progressbar" aria-label="Transfer progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><i style={{ width: progress + '%' }}/></div>
+          {(transfer==='sending'||transfer==='receiving')&&rate&&!paused&&<p className="transfer-rate">{humanSize(rate.bytesPerSecond)}/s · {Math.ceil(rate.remaining)} seconds estimated remaining</p>}
+          {transfer==='sending'&&<button className="mini-action" onClick={()=>{pauseRef.current=!pauseRef.current;setPaused(pauseRef.current);setRate(null)}}>{paused?'Resume transfer':'Pause transfer'}</button>}
           {verifiedDigest && <p className="digest">Integrity digest <code>{verifiedDigest}</code></p>}
 
         </section>}

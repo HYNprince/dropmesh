@@ -106,3 +106,6 @@ Generate a 256-bit permanent key and copy it before hosting. The rendezvous serv
 
 ## DropCam
 Separate peer-to-peer video connection negotiated over the already connected data channel. Sender requests camera sharing, receiver accepts, sender's browser prompts for camera permission. Video only; no audio/recording. Camera tracks stop on session end/unmount. ICE gathering is bounded; STUN-only connectivity, mobile permissions and actual video streaming require real-device validation.
+
+## Transfer controls
+Sender can pause and resume on the same connected channel. Sampled throughput and ETA are estimates. Retry unfinished files after reconnecting to the same recipient; completed/duplicate batch entries are excluded. An interrupted individual file restarts, not byte-level checkpoint resume. Retry list is held in memory only. No persistent network resume is claimed.
