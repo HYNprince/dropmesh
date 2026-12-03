@@ -1,0 +1,7 @@
+const hex=(a:Uint8Array)=>Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');
+export function makeSpaceKey(){return hex(crypto.getRandomValues(new Uint8Array(32)));}
+export function validSpaceKey(key:string){return /^[0-9a-f]{64}$/.test(key);}
+export async function spaceId(key:string){if(!validSpaceKey(key))throw Error('Invalid personal key');return hex(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('dropmesh-space-route-v1:'+key))));}
+export function fingerprints(sdp:string){const matches=[...sdp.matchAll(/^a=fingerprint:sha-256 ([0-9a-f:]+)\r?$/gim)].map(x=>x[1].toLowerCase());const unique=[...new Set(matches)];if(unique.length!==1||!/^([0-9a-f]{2}:){31}[0-9a-f]{2}$/.test(unique[0]))throw Error('Unsupported peer fingerprint');return unique[0];}
+export async function spaceProof(key:string,local:string,remote:string,role:'host'|'guest'){if(!validSpaceKey(key))throw Error('Invalid personal key');const bind=[fingerprints(local),fingerprints(remote)].sort().join('|');const k=await crypto.subtle.importKey('raw',new TextEncoder().encode(key),{name:'HMAC',hash:'SHA-256'},false,['sign']);return hex(new Uint8Array(await crypto.subtle.sign('HMAC',k,new TextEncoder().encode('dropmesh-space-proof-v1:'+role+':'+bind))));}
+export function equalProof(a:string,b:string){if(!/^[0-9a-f]{64}$/.test(a)||a.length!==b.length)return false;let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;}

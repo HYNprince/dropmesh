@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "DropMesh",
+  "short_name": "DropMesh",
+  "description": "Original quality cross-device sharing",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#fff8eb",
+  "theme_color": "#bca9ff",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -17,10 +17,9 @@
         },
         {
           "key": "Permissions-Policy",
-          "value": "camera=(), microphone=(), geolocation=()"
+          "value": "camera=(self), microphone=(), geolocation=(), display-capture=(self)"
         }
       ]
     }
-  ],
-  "ignoreCommand": "git log -1 --pretty=%s | grep -Fq '[render-backend-only]'"
+  ]
 }

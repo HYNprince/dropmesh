@@ -91,5 +91,5 @@ If pairing succeeds but WebRTC fails across networks, a **TURN relay with short-
 - No TURN and no browser-to-browser automated end-to-end suite yet.
 - Re-run dependency audit and review security issues before inviting users or sharing sensitive data.
 
-## Existing production service update
-The existing Render service can deploy the updated `main` server code without creating a new endpoint. Use the existing `npm run signal` start command and health path `/health`. The server now allows the two verified production Vercel origins in addition to any explicitly configured HTTPS origins. Health response includes `protocol: 2` and `roomCodeLength: 8`. The frontend production release is maintained separately; a commit marked `[render-backend-only]` skips the Vercel build. Render must have auto-deploy enabled for the linked branch, or the service owner must deploy the latest commit. This does not change hosting plan or provide TURN. Existing in-memory rooms will be lost when the server restarts.
+## Consolidated v0.8 production code
+Both Vercel and the existing Render service can now use `main`. Keep the current `VITE_SIGNAL_URL` and Render service URL. Render start command remains `npm run signal`; health path remains `/health` and reports `protocol: 2` and `roomCodeLength: 8`. The two current production origins are allowed along with explicitly configured HTTPS origins. No new service or plan is needed. Existing in-memory rooms are lost on server restart. Confirm Render deployment and test both browsers before claiming live transfers work.

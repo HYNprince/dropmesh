@@ -1,0 +1,4 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {makeSpaceKey,validSpaceKey,spaceId,spaceProof,equalProof} from '../src/lib/space.ts';
+const sdp=n=>'v=0\r\na=fingerprint:sha-256 '+Array(32).fill(n).join(':')+'\r\n';
+test('personal keys are 256 bits; rendezvous identifier is deterministic and separate from key',async()=>{const k=makeSpaceKey();assert.ok(validSpaceKey(k));assert.notEqual(k,makeSpaceKey());assert.notEqual(await spaceId(k),k);assert.equal(await spaceId(k),await spaceId(k));});
+test('proof is bound to key, both DTLS fingerprints and role',async()=>{const k=makeSpaceKey(),a=sdp('AB'),b=sdp('CD');const p=await spaceProof(k,a,b,'host');assert.ok(equalProof(p,await spaceProof(k,b,a,'host')));assert.ok(!equalProof(p,await spaceProof(k,a,b,'guest')));assert.ok(!equalProof(p,await spaceProof(k,a,sdp('EF'),'host')));assert.ok(!equalProof(p,await spaceProof(makeSpaceKey(),a,b,'host')));});
