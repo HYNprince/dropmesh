@@ -9,7 +9,7 @@ export const MAX_BUFFERED = 256 * 1024;
 export const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const ROOM_LENGTH = 8;
 export const LEGACY_ROOM_LENGTH = 12;
-export type FileMeta = { type: 'meta'; id: string; name: string; size: number; mime: string; sha256: string; hashMode?: 'sha256-blocks-v1' };
+export type FileMeta = { type: 'meta'; id: string; name: string; size: number; mime: string; sha256: string; hashMode?: 'sha256-blocks-v1'; storageMode?: 'disk-blocks-v1' };
 
 export function isValidCode(value: string): boolean {
   return (value.length === ROOM_LENGTH || value.length === LEGACY_ROOM_LENGTH) && [...value].every(char => ROOM_ALPHABET.includes(char));
@@ -23,6 +23,8 @@ export function parseMeta(value: unknown): FileMeta | null {
   if (typeof obj.mime !== 'string' || obj.mime.length > 120) return null;
   if (typeof obj.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(obj.sha256)) return null;
   if (obj.size > MEMORY_FILE_LIMIT ? obj.hashMode !== 'sha256-blocks-v1' : obj.hashMode !== undefined) return null;
+  if (obj.storageMode !== undefined && obj.storageMode !== 'disk-blocks-v1') return null;
+  if (obj.storageMode && obj.size === 0) return null;
   return obj as FileMeta;
 }
 export function pairingUrl(pageUrl: string, room: string): string {

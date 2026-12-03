@@ -71,3 +71,5 @@ test('multi-file validation enforces file/count/total byte limits', () => {
 
 test('new short codes and old codes remain readable during migration',()=>{assert.ok(isValidCode('ABCDEFGH'));assert.ok(isValidCode('ABCDEFGHJKLM'));assert.equal(isValidCode('ABCDEFG'),false);assert.equal(codeFromHash('#pair=ABCDEFGH'),'ABCDEFGH');});
 test('repeated picker selections append, and invalid additions preserve existing files',()=>{const a={name:'a.jpg',size:4},b={name:'b.jpg',size:5};assert.deepEqual(appendSelection([a],[b]),{files:[a,b],error:null});const bad=appendSelection([a],[{size:MAX_FILE+1,name:'too-large'}]);assert.ok(bad.error);assert.deepEqual(bad.files,[a]);});
+
+test('optional disk-backed transport is valid for small nonempty files without changing whole-file hash mode',()=>{assert.ok(parseMeta({...sample,storageMode:'disk-blocks-v1'}));assert.equal(parseMeta({...sample,storageMode:'bad'}),null);assert.equal(parseMeta({...sample,size:0,storageMode:'disk-blocks-v1'}),null);});

@@ -21,7 +21,7 @@ type Signal = { type: 'offer' | 'answer' | 'candidate'; sdp?: RTCSessionDescript
 type ServerMessage = { type: string; room?: string; initiator?: boolean; data?: Signal; message?: string; challenge?: string };
 type Control = { type: string; id?: string } & Record<string, unknown>;
 type Outbound = { meta: FileMeta; file: File; started: boolean; index: number; acked?: number; waitingFor?: number };
-type QueueStage = 'queued' | 'hashing' | 'offered' | 'sending' | 'awaiting' | 'verified' | 'rejected' | 'failed';
+type QueueStage = 'queued' | 'hashing' | 'offered' | 'sending' | 'awaiting' | 'verified' | 'duplicate' | 'rejected' | 'failed';
 type QueueItem = { name: string; size: number; stage: QueueStage; progress: number };
 type Batch = { files: File[]; next: number; busy: boolean };
 type ReceivedItem = { id: string; name: string; url: string; sha256: string; size: number; mime: string; blockHash: boolean; diskBacked: boolean };
@@ -41,6 +41,12 @@ function validateSignalUrl(): string | null {
   } catch { return 'Signaling URL is invalid.'; }
 }
 
+function MediaThumb({file}:{file:File}){
+  const [url,setUrl]=useState('');
+  const preview=/^image\/(jpeg|png|gif|webp|avif|bmp)$/.test(file.type);
+  useEffect(()=>{if(!preview){setUrl('');return;}const src=URL.createObjectURL(file);setUrl(src);return()=>URL.revokeObjectURL(src);},[file,preview]);
+  return url?<img className="media-thumb" src={url} alt="" loading="lazy"/>:<span className="media-thumb media-placeholder" aria-hidden="true">{file.type.startsWith('video/')?'VID':'FILE'}</span>;
+}
 function App() {
   const [view, setView] = useState<'transfer' | 'vault'>('transfer');
   const [tapState,setTapState]=useState<'off'|'arming'|'armed'|'match'|'confirmed'>('off');
@@ -53,6 +59,8 @@ function App() {
   const [peerRequest,setPeerRequest]=useState('');
   const [sessionConsent,setSessionConsent]=useState(false);
   const sessionConsentRef=useRef(false);
+  const peerDisk=useRef(false);
+  const mediaInput=useRef<HTMLInputElement|null>(null);
   const [skipDuplicates,setSkipDuplicates]=useState(true);
   const batchDigests=useRef(new Set<string>());
   const [verifiedRows,setVerifiedRows]=useState<{name:string;size:number;digest:string}[]>([]);
@@ -145,6 +153,7 @@ function App() {
     setProgress(0);
   }
   function cleanup() {
+    peerDisk.current=false;
     setTapState('off');setChallenge('');setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
     clearTimers();
     resetTransfer();
@@ -267,7 +276,7 @@ function App() {
         const next = Math.min(offset + CHUNK_SIZE, record.file.size);
         const buffer = await record.file.slice(offset, next).arrayBuffer();
         if (outbound.current !== record || channel.readyState !== 'open') throw new Error('Transfer interrupted');
-        if (record.meta.hashMode && (next % BLOCK_SIZE === 0 || next === record.file.size)) record.waitingFor = next;
+        if ((record.meta.hashMode || record.meta.storageMode) && (next % BLOCK_SIZE === 0 || next === record.file.size)) record.waitingFor = next;
         channel.send(buffer);
         offset = next;
         const pct = Math.round(100 * offset / record.file.size);
@@ -297,7 +306,7 @@ function App() {
     }
   }
   function handleControl(message: Control) {
-    if(message.type==='hello' && typeof message.name==='string'){setPeerName(message.name.replace(/[\u0000-\u001f\u007f]/g,'').slice(0,40)||'Connected device');return;}
+    if(message.type==='hello' && typeof message.name==='string'){peerDisk.current=message.diskBlocks===true;setPeerName(message.name.replace(/[\u0000-\u001f\u007f]/g,'').slice(0,40)||'Connected device');return;}
     if(message.type==='file-request' && typeof message.text==='string' && message.text.length<=500){setPeerRequest(message.text);return;}
     if(message.type==='clipboard' && typeof message.text==='string' && message.text.length<=2000){setPeerText(message.text);return;}
     if (message.type === 'meta') {
@@ -306,7 +315,7 @@ function App() {
       if (inbound.current || outbound.current ||
           downloadUrls.current.length >= MAX_BATCH_FILES ||
           receivedBytes.current + meta.size > MAX_BATCH_BYTES ||
-          (!meta.hashMode && memoryBytes.current + meta.size > MEMORY_SESSION_LIMIT)) {
+          (!meta.hashMode && !meta.storageMode && memoryBytes.current + meta.size > MEMORY_SESSION_LIMIT)) {
         sendControl({ type: 'reject', id: meta.id }); return;
       }
       inbound.current = { meta, approved: false, parts: [], bytes: 0, verifying: false };
@@ -319,7 +328,7 @@ function App() {
     const id = message.id;
     if (typeof id !== 'string') return;
     const out = outbound.current;
-    if (message.type === 'block-ack' && out?.meta.id === id && out.started && out.meta.hashMode && typeof message.bytes === 'number' && message.bytes === out.waitingFor) { out.acked = message.bytes; return; }
+    if (message.type === 'block-ack' && out?.meta.id === id && out.started && (out.meta.hashMode || out.meta.storageMode) && typeof message.bytes === 'number' && message.bytes === out.waitingFor) { out.acked = message.bytes; return; }
     if (message.type === 'accept' && out?.meta.id === id) {
       if (out.started) return;
       out.started = true;
@@ -349,7 +358,7 @@ function App() {
   }
   function handleBinary(data: ArrayBuffer) {
     const record = inbound.current;
-    if (!record || !record.approved || record.verifying || record.writing || data.byteLength === 0 || data.byteLength > CHUNK_SIZE || record.bytes + data.byteLength > record.meta.size || (record.meta.hashMode && !record.disk)) {
+    if (!record || !record.approved || record.verifying || record.writing || data.byteLength === 0 || data.byteLength > CHUNK_SIZE || record.bytes + data.byteLength > record.meta.size || ((record.meta.hashMode || record.meta.storageMode) && !record.disk)) {
       setError('Unexpected file data; closed the connection.');
       dc.current?.close();
       return;
@@ -378,12 +387,13 @@ function App() {
       peerTimer.current = null;
       setStatus('connected');
       setTapState('off');
-      channel.send(JSON.stringify({type:'hello',name:nameRef.current}));
+      channel.send(JSON.stringify({type:'hello',name:nameRef.current,diskBlocks:!!navigator.storage?.getDirectory}));
       setError('');
     };
     channel.onclose = () => {
       if (channel !== dc.current) return;
       resetTransfer();
+      peerDisk.current=false;sessionConsentRef.current=false;setSessionConsent(false);
       setStatus(s => s === 'connected' ? 'disconnected' : s);
     };
     channel.onerror = () => setError('Data channel error');
@@ -578,7 +588,7 @@ function App() {
       if (cancelled.current || batch.current !== current || dc.current?.readyState !== 'open') return;
       if (outbound.current || inbound.current) return;
       if(skipDuplicates && batchDigests.current.has(sha256+':'+file.size)){
-        markQueue(index,'rejected',0);current.next++;current.busy=false;
+        markQueue(index,'duplicate',0);current.next++;current.busy=false;
         setError('Skipped an identical file already verified in this batch: '+file.name);
         queueMicrotask(()=>void offerNextFile());return;
       }
@@ -588,6 +598,7 @@ function App() {
         name: sanitizeFileName(file.name), size: file.size,
         mime: (file.type || 'application/octet-stream').slice(0, 120), sha256,
         ...(file.size > MEMORY_FILE_LIMIT ? {hashMode:'sha256-blocks-v1' as const} : {}),
+        ...(peerDisk.current && file.size>0 && file.size<=MEMORY_FILE_LIMIT ? {storageMode:'disk-blocks-v1' as const} : {}),
       };
       outbound.current = { meta, file, started: false, index };
       current.next += 1;
@@ -626,7 +637,7 @@ function App() {
     record.approved = true;
     setIncoming(null);
     setTransfer('receiving');
-    if (record.meta.hashMode) {
+    if (record.meta.hashMode || record.meta.storageMode) {
       try {
         const disk = await DiskSink.open();
         if(inbound.current !== record) { void disk.dispose(); return; }
@@ -693,7 +704,7 @@ function App() {
       </a>
       <nav className="topright" aria-label="Main navigation">
         <button className={"view-tab "+(view==='transfer'?'active-tab':'')} onClick={()=>setView('transfer')}>Transfers</button><button className={"view-tab "+(view==='vault'?'active-tab':'')} onClick={()=>setView('vault')}>Private gallery</button>
-        <span className="version">V0.5 <Star size={13} fill="currentColor"/></span>
+        <span className="version">V0.6 <Star size={13} fill="currentColor"/></span>
       </nav>
     </header>
 
@@ -730,7 +741,7 @@ function App() {
           <div className="radar-self">{/Android|iPhone|iPad/i.test(navigator.userAgent)?<Smartphone size={28}/>:<Monitor size={28}/>}<span>{localName||"This device"}</span></div>
           {status==='connected'&&<button className="radar-peer" onClick={()=>fileInput.current?.click()} title="Select files for this connected device"><Smartphone size={28}/><span>{peerName||'Connected peer'}</span><small>Tap to share</small></button>}
         </div>
-        <div className="radar-actions"><label>Device name <input maxLength={40} value={localName} onChange={e=>{setLocalName(e.target.value);if(status==='connected')sendControl({type:'hello',name:e.target.value});}}/></label><button disabled={status!=='idle'} onClick={()=>void beginTap()}><Radio size={17}/> DropTap (experimental)</button></div>
+        <div className="radar-actions"><label>Device name <input maxLength={40} value={localName} onChange={e=>{setLocalName(e.target.value);if(status==='connected')sendControl({type:'hello',name:e.target.value,diskBlocks:!!navigator.storage?.getDirectory});}}/></label><button disabled={status!=='idle'} onClick={()=>void beginTap()}><Radio size={17}/> DropTap (experimental)</button></div>
         {tapState!=='off'&&<div className="tap-box" role="status">{tapState==='arming'?'Connecting to pairing service…':tapState==='armed'?'On both phones, enable DropTap and gently touch them together. Matching is experimental.':<><strong>Compare this code on both screens: {challenge}</strong><p>Only confirm if you recognize the other device and the codes match. This is not cryptographic identity verification.</p><button disabled={tapState==='confirmed'} onClick={confirmPhysicalTap}>{tapState==='confirmed'?'Waiting for other device…':'Codes match — connect'}</button></>}<button onClick={leave}>Cancel</button></div>}
       </section>
       <section className="desk" id="transfer-desk" aria-label="Transfer desk">
@@ -781,8 +792,9 @@ function App() {
               <div className="drop-illustration"><span className="drop-rays">✳</span><FolderOpen size={44} strokeWidth={2}/><span className="drop-plus">+</span></div>
               {selected.length ? <><strong className="filename">{selected.length} FILES SELECTED</strong><span className="drop-sub">{humanSize(selected.reduce((sum, file) => sum + file.size, 0))} · CLICK TO ADD MORE</span></> : <><strong>{dragActive ? 'Release to add files' : 'Drag files here'}</strong><span className="drop-sub">or click to pick multiple files</span></>}
             </div>
+            <div className="selection-tools media-tools"><input ref={mediaInput} type="file" accept="image/*,video/*" multiple hidden onChange={e=>{chooseFiles(Array.from(e.target.files||[]));e.target.value=''}}/><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>mediaInput.current?.click()}>+ Photos & videos</button><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Any files</button></div>
             {selected.length > 0 && <div className="batch-selected" aria-label="Files ready to send">
-              {selected.map((file, index) => <div key={index}><span>{index + 1}. {file.name}</span><span>{humanSize(file.size)} <button type="button" className="mini-action" disabled={uploadBusy||!!batch.current||!!inbound.current} aria-label={'Remove '+file.name} onClick={()=>setSelected(prev=>prev.filter((_,i)=>i!==index))}><X size={15}/></button></span></div>)}
+              {selected.map((file, index) => <div key={index}><span className="selected-file"><MediaThumb file={file}/><span>{index + 1}. {file.name}</span></span><span>{humanSize(file.size)} <button type="button" className="mini-action" disabled={uploadBusy||!!batch.current||!!inbound.current} aria-label={'Remove '+file.name} onClick={()=>setSelected(prev=>prev.filter((_,i)=>i!==index))}><X size={15}/></button></span></div>)}
               <div className="selection-tools"><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Add more photos or videos</button><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>setSelected([])}>Clear selection</button></div>
             </div>}
             <label className="option-line"><input type="checkbox" checked={skipDuplicates} disabled={uploadBusy||!!batch.current} onChange={e=>setSkipDuplicates(e.target.checked)}/> Skip identical files already verified in this batch</label>
@@ -813,7 +825,7 @@ function App() {
             <span className="batch-name">{file.name} ({humanSize(file.size)}) · {file.blockHash ? 'Block digest' : 'SHA-256'}</span>
             <span className="receive-actions"><a href={file.url} download={file.name} className="batch-download"><Download size={16}/> Download</a><button className="mini-action" onClick={()=>removeReceived(file)} title="Remove temporary copy after saving">Remove</button></span>
           </div>)}
-          <p>Small files use SHA-256; large files use an ordered SHA-256 block digest. Both include a size check. Save downloads before removing temporary copies. Memory-backed files: {humanSize(memoryBytes.current)} / 200 MiB.</p>
+          <p>Small files use SHA-256; large files use an ordered SHA-256 block digest. Both include a size check. Save downloads before removing temporary copies. Fallback memory-backed files: {humanSize(memoryBytes.current)} / 200 MiB.</p>
         </section>}
         {verifiedRows.length>0&&<section className="batch-results received-results"><strong>DROP SPACE / TRANSFER RECEIPT</strong><p>{verifiedRows.length} receiver-verified files · {humanSize(verifiedRows.reduce((n,f)=>n+f.size,0))} reported transferred. Confirm files are saved on your other device before manually deleting originals.</p><button className="mini-action" onClick={exportReceipt}>Export verification receipt</button></section>}
         {error && <div className="error" role="alert"><AlertTriangle size={20}/><span>{error}</span><button aria-label="Dismiss error" onClick={() => setError('')}><X size={18}/></button></div>}
@@ -836,7 +848,7 @@ function App() {
       </section>
       </div>
     </main>
-    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.5 · PREVIEW · NO IDENTITY VERIFICATION</span></footer>
+    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.6 · PREVIEW · NO IDENTITY VERIFICATION</span></footer>
     {qrOpen && qr && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setQrOpen(false); }}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Enlarged QR pairing code"><div className="modal-header"><span>Pair your device</span><button onClick={() => setQrOpen(false)} aria-label="Close QR code"><X size={21}/></button></div><img src={qr} alt="Large QR code for pairing"/><p>Anyone with this code can attempt to join. Only share privately.</p><button className="mainbtn comic-button" onClick={() => void copyValue(pairLink, 'link')}>{copied === 'link' ? <Check size={19}/> : <Copy size={19}/>} {copied === 'link' ? 'LINK COPIED!' : 'COPY INVITE LINK'}</button></div>
     </div>}
