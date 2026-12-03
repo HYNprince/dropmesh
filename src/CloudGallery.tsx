@@ -14,7 +14,7 @@ export function CloudGallery({received}:{received:Received[]}){
  useEffect(()=>{if(!session)return;const t=setTimeout(exit,Math.max(0,session.expires-Date.now()-1000));return()=>clearTimeout(t);},[session]);
  async function open(){
   if(busy||!galleryConfigured||mode==='create'&&!saved)return;setBusy(true);setNote('');const token=++epoch.current;
-  try{const k=await galleryKeys(username,secret);if(mode==='create')await cloudCreate(k.alias,k.password);const s=await cloudSignIn(k.alias,k.password,k.key,k.name);if(!active.current||epoch.current!==token){void cloudLogout(s);return;}
+  try{const k=await galleryKeys(username,secret);if(mode==='create'){await cloudCreate(k.alias,k.password);if(active.current&&epoch.current===token){setMode('access');setNote('ID created. Opening your gallery…');}}const s=await cloudSignIn(k.alias,k.password,k.key,k.name);if(!active.current||epoch.current!==token){void cloudLogout(s);return;}
    let list:CloudItem[];try{list=await cloudList(s);}catch(e){void cloudLogout(s);throw e;}if(!active.current||epoch.current!==token){void cloudLogout(s);return;}current.current=s;setSession(s);setItems(list);setSecret('');setShow(false);setNote('Private gallery opened.');
   }catch(e){if(active.current&&epoch.current===token)setNote(e instanceof Error?e.message:'Unable to open gallery.');}finally{if(active.current&&epoch.current===token)setBusy(false);}
  }

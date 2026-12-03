@@ -7,7 +7,11 @@ export type CloudItem=Awaited<ReturnType<typeof readObjectName>>;
 async function request(path:string,token:string,options:RequestInit={}){
  if(!galleryConfigured)throw Error('Cloud gallery is not configured.');
  const response=await fetch(endpoint+path,{...options,cache:'no-store',headers:{apikey:publicKey,Authorization:'Bearer '+token,...options.headers}});
- if(!response.ok)throw Error(response.status===401?'Session expired or credentials are incorrect. Exit and reopen the gallery.':response.status===429?'Too many requests. Try again later.':'Cloud request failed ('+response.status+').');
+ if(!response.ok){
+   let code='';try{const body=await response.json();code=String(body.error_code||body.code||'');}catch{}
+   if(path.startsWith('/auth/v1/token')&&(response.status===400||response.status===401))throw Error(code==='email_not_confirmed'?'Gallery creation is incomplete. Contact the project owner.':'Gallery ID or secret not recognized. If you have not successfully created an ID, choose Create ID first.');
+   throw Error(response.status===401?'Session expired. Exit and reopen the gallery.':response.status===429?'Too many requests. Try again later.':'Cloud request failed ('+response.status+').');
+ }
  return response;
 }
 export async function cloudSignIn(alias:string,password:string,key:CryptoKey,name:string){
