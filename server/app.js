@@ -3,9 +3,11 @@ import http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const ROOM_LENGTH = 12; // ~60 bits of bearer-secret entropy
-const ROOM_TTL_MS = 10 * 60_000;
+const ROOM_LENGTH = 8; // 40 bits; short-lived, rate-limited bearer secret
+const ROOM_TTL_MS = 5 * 60_000;
 const HEARTBEAT_MS = 30_000;
+const TAP_WINDOW = 1800;
+const TAP_CONFIRM_MS = 25_000;
 
 function makeCode() {
   return Array.from({ length: ROOM_LENGTH }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
@@ -43,10 +45,13 @@ export function createSignalingServer({
   const clients = new Map();
   const ipSockets = new Map();
   const attempts = new Map();
+  const joinAttempts = new Map();
+  const armed = new Map();
+  const matches = new Map();
   const server = http.createServer((req, res) => {
     if (req.url === '/health') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      res.end(JSON.stringify({ status: 'ok' }));
+      res.end(JSON.stringify({ status: 'ok', protocol: 2, roomCodeLength: ROOM_LENGTH }));
     } else {
       res.writeHead(404, { 'content-type': 'text/plain' });
       res.end('Not found');
@@ -56,6 +61,51 @@ export function createSignalingServer({
 
   function reply(ws, msg) {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  }
+  function clearTap(ws, notify = true) {
+    armed.delete(ws);
+    const match = matches.get(ws);
+    if (!match) return;
+    clearTimeout(match.timer);
+    for (const peer of match.peers) {
+      matches.delete(peer);
+      if (notify && peer !== ws) reply(peer,{type:'tap-cancelled'});
+    }
+  }
+  function matchTap(ws, ip) {
+    const entry = armed.get(ws);
+    const now = Date.now();
+    if (!entry || entry.until < now || matches.has(ws) || clients.has(ws)) return;
+    if (entry.pulse && now-entry.pulse < TAP_WINDOW) return;
+    entry.pulse = now;
+    // The transport IP is only a rough scope; proxies and shared networks can collide.
+    // Both participants must compare a screen code and explicitly confirm.
+    const candidates = [...armed].filter(([peer,a])=>peer!==ws && a.ip===ip &&
+      a.until>=now && a.pulse && now-a.pulse<=TAP_WINDOW && !matches.has(peer) && !clients.has(peer));
+    if (candidates.length !== 1) return;
+    const other=candidates[0][0];
+    armed.delete(ws);armed.delete(other);
+    const challenge=String(randomInt(100000,1000000));
+    const match={peers:[other,ws],challenge,confirmed:new Set(),timer:null};
+    match.timer=setTimeout(()=>{
+      for(const peer of match.peers){matches.delete(peer);reply(peer,{type:'tap-cancelled'});}
+    },TAP_CONFIRM_MS);
+    match.timer.unref();
+    for(const peer of match.peers){matches.set(peer,match);reply(peer,{type:'tap-match',challenge});}
+  }
+  function confirmTap(ws,challenge) {
+    const match=matches.get(ws);
+    if(!match || challenge!==match.challenge || clients.has(ws)) return;
+    match.confirmed.add(ws);
+    if(match.confirmed.size!==2)return;
+    const [host,guest]=match.peers;
+    clearTap(ws,false);
+    if(host.readyState!==WebSocket.OPEN || guest.readyState!==WebSocket.OPEN || clients.has(host)||clients.has(guest))return;
+    let code;do{code=makeCode()}while(rooms.has(code));
+    rooms.set(code,{host,guest,createdAt:Date.now()});
+    clients.set(host,{code,role:'host'});clients.set(guest,{code,role:'guest'});
+    reply(host,{type:'room-created',room:code});reply(guest,{type:'joined',room:code});
+    reply(host,{type:'peer-ready',initiator:true});reply(guest,{type:'peer-ready',initiator:false});
   }
   function prune(room, code, notifyHost = true) {
     rooms.delete(code);
@@ -129,7 +179,32 @@ export function createSignalingServer({
       try { msg = JSON.parse(raw.toString()); }
       catch { reply(ws, { type: 'error', message: 'Invalid JSON' }); return; }
       if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+      if(msg.type==='tap-arm'){
+        if(clients.has(ws)||matches.has(ws))return;
+        armed.set(ws,{ip,until:Date.now()+30_000,pulse:0});
+        reply(ws,{type:'tap-armed'});return;
+      }
+      if(msg.type==='tap-pulse'){matchTap(ws,ip);return;}
+      if(msg.type==='tap-confirm'){confirmTap(ws,msg.challenge);return;}
+      if(msg.type==='tap-cancel'){clearTap(ws);reply(ws,{type:'tap-cancelled'});return;}
+      if(msg.type==='space-host'||msg.type==='space-join'){
+        clearTap(ws);
+        if(clients.has(ws)||typeof msg.space!=='string'||!(/^[0-9a-f]{64}$/).test(msg.space))return reply(ws,{type:'error',message:'Invalid personal space'});
+        const code='space:'+msg.space;
+        if(msg.type==='space-host'){
+          if(rooms.has(code))return reply(ws,{type:'error',message:'Personal space already online'});
+          rooms.set(code,{host:ws,guest:null,createdAt:Date.now(),personal:true});
+          clients.set(ws,{code,role:'host'});reply(ws,{type:'space-hosted'});return;
+        }
+        const window=joinAttempts.get(ip)||{count:0,startedAt:Date.now()};joinAttempts.set(ip,window);
+        if(!rate(window,Date.now(),15))return reply(ws,{type:'error',message:'Too many join attempts'});
+        const room=rooms.get(code);
+        if(!room||room.guest)return reply(ws,{type:'error',message:'Personal space is offline or busy'});
+        room.guest=ws;clients.set(ws,{code,role:'guest'});
+        reply(ws,{type:'space-joined'});reply(room.host,{type:'peer-ready',initiator:true});reply(ws,{type:'peer-ready',initiator:false});return;
+      }
       if (msg.type === 'create') {
+        clearTap(ws);
         if (clients.has(ws)) return reply(ws, { type: 'error', message: 'Leave your room first' });
         let code;
         do { code = makeCode(); } while (rooms.has(code));
@@ -139,7 +214,11 @@ export function createSignalingServer({
         return;
       }
       if (msg.type === 'join') {
+        clearTap(ws);
         if (clients.has(ws)) return reply(ws, { type: 'error', message: 'Leave your room first' });
+        const joinWindow=joinAttempts.get(ip)||{count:0,startedAt:Date.now()};
+        joinAttempts.set(ip,joinWindow);
+        if(!rate(joinWindow,Date.now(),15))return reply(ws,{type:'error',message:'Too many join attempts. Try again in a minute.'});
         const code = msg.room;
         if (!isValidCode(code)) return reply(ws, { type: 'error', message: 'Invalid pairing code' });
         const room = rooms.get(code);
@@ -163,6 +242,7 @@ export function createSignalingServer({
       }
     });
     const cleanup = () => {
+      clearTap(ws);
       leave(ws);
       const group = ipSockets.get(ip);
       if (group) {
@@ -177,13 +257,15 @@ export function createSignalingServer({
   const heartbeat = setInterval(() => {
     const now = Date.now();
     for (const [code, room] of rooms) {
-      if (!room.guest && now - room.createdAt >= roomTtlMs) prune(room, code);
+      if (!room.personal && !room.guest && now - room.createdAt >= roomTtlMs) prune(room, code);
     }
     for (const ws of wss.clients) {
       if (!ws.alive) { ws.terminate(); continue; }
       ws.alive = false;
       ws.ping();
     }
+    for(const [peer,a] of armed) if(a.until<now) armed.delete(peer);
+    for(const [ip,info] of joinAttempts)if(now-info.startedAt>120_000)joinAttempts.delete(ip);
     for (const [ip, info] of attempts) {
       if (now - info.startedAt > 120_000) attempts.delete(ip);
     }

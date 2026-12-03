@@ -21,5 +21,6 @@
         }
       ]
     }
-  ]
+  ],
+  "ignoreCommand": "git log -1 --pretty=%s | grep -Fq '[render-backend-only]'"
 }

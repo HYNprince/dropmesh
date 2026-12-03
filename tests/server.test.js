@@ -34,11 +34,11 @@ async function createRoom(ws) {
   return (await done).room;
 }
 
-test('server-generated room code has 12 safe characters', async t => {
+test('server-generated room code has 8 safe characters', async t => {
   const { url } = await setup(t);
   const host = await connect(url);
   const room = await createRoom(host);
-  assert.match(room, /^[A-HJ-NP-Z2-9]{12}$/);
+  assert.match(room, /^[A-HJ-NP-Z2-9]{8}$/);
 });
 
 test('host and one guest can pair and relay an SDP offer', async t => {
@@ -62,7 +62,7 @@ test('rejects unknown room codes and third connections', async t => {
   const { url } = await setup(t);
   const host = await connect(url), guest = await connect(url), third = await connect(url);
   const bad = next(guest, 'error');
-  guest.send(JSON.stringify({ type: 'join', room: 'AAAAAAAAAAAA' }));
+  guest.send(JSON.stringify({ type: 'join', room: 'AAAAAAAA' }));
   assert.match((await bad).message, /unavailable/i);
   const room = await createRoom(host);
   const joined = next(guest, 'joined');
@@ -161,3 +161,9 @@ test('server rejects oversized SDP, rather than forwarding it', async t => {
   host.send(JSON.stringify({ type: 'signal', data: { type: 'offer', sdp: { type: 'offer', sdp: 'a'.repeat(33000) } } }));
   assert.match((await bad).message, /invalid/i);
 });
+
+test('short codes are protected by an IP join-attempt budget',async t=>{const {url}=await setup(t);const guest=await connect(url);for(let i=0;i<16;i++){const err=next(guest,'error');guest.send(JSON.stringify({type:'join',room:'AAAAAAAA'}));const m=await err;if(i===15)assert.match(m.message,/too many join attempts/i);else assert.match(m.message,/unavailable/i)}});
+
+test('personal space accepts only explicit valid route identifiers and connects the matching host',async t=>{const {url}=await setup(t);const host=await connect(url),guest=await connect(url);let hosted=next(host,'space-hosted');host.send(JSON.stringify({type:'space-host',space:'a'.repeat(64)}));await hosted;const wrong=next(guest,'error');guest.send(JSON.stringify({type:'space-join',space:'b'.repeat(64)}));assert.match((await wrong).message,/offline/i);const hr=next(host,'peer-ready'),gr=next(guest,'peer-ready'),joined=next(guest,'space-joined');guest.send(JSON.stringify({type:'space-join',space:'a'.repeat(64)}));await joined;assert.equal((await hr).initiator,true);assert.equal((await gr).initiator,false);});
+
+test('health announces current signaling protocol',async t=>{const {url}=await setup(t);const res=await fetch(url.replace('ws:','http:').replace('/signal','/health'));assert.equal(res.status,200);assert.deepEqual(await res.json(),{status:'ok',protocol:2,roomCodeLength:8});});
