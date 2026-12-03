@@ -1,11 +1,14 @@
-export const MAX_FILE = 100 * 1024 * 1024;
+export const MEMORY_FILE_LIMIT = 100 * 1024 * 1024;
+export const MEMORY_SESSION_LIMIT = 200 * 1024 * 1024;
+export const MAX_FILE = 1024 * 1024 * 1024;
+export const BLOCK_SIZE = 4 * 1024 * 1024;
 export const MAX_BATCH_FILES = 20;
-export const MAX_BATCH_BYTES = 200 * 1024 * 1024;
+export const MAX_BATCH_BYTES = 2 * 1024 * 1024 * 1024;
 export const CHUNK_SIZE = 16 * 1024;
 export const MAX_BUFFERED = 256 * 1024;
 export const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const ROOM_LENGTH = 12;
-export type FileMeta = { type: 'meta'; id: string; name: string; size: number; mime: string; sha256: string };
+export type FileMeta = { type: 'meta'; id: string; name: string; size: number; mime: string; sha256: string; hashMode?: 'sha256-blocks-v1' };
 
 export function isValidCode(value: string): boolean {
   return value.length === ROOM_LENGTH && [...value].every(char => ROOM_ALPHABET.includes(char));
@@ -18,6 +21,7 @@ export function parseMeta(value: unknown): FileMeta | null {
   if (typeof obj.size !== 'number' || !Number.isSafeInteger(obj.size) || obj.size < 0 || obj.size > MAX_FILE) return null;
   if (typeof obj.mime !== 'string' || obj.mime.length > 120) return null;
   if (typeof obj.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(obj.sha256)) return null;
+  if (obj.size > MEMORY_FILE_LIMIT ? obj.hashMode !== 'sha256-blocks-v1' : obj.hashMode !== undefined) return null;
   return obj as FileMeta;
 }
 export function pairingUrl(pageUrl: string, room: string): string {
@@ -60,10 +64,24 @@ export function validateFileSelection(files: ReadonlyArray<{ size: number }>): s
   let total = 0;
   for (const file of files) {
     if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_FILE) {
-      return 'Each file must be no larger than 100 MiB.';
+      return 'Each file must be no larger than 1 GiB.';
     }
     total += file.size;
-    if (total > MAX_BATCH_BYTES) return 'Total batch size must be 200 MiB or less.';
+    if (total > MAX_BATCH_BYTES) return 'Total batch size must be 2 GiB or less.';
   }
   return null;
+}
+
+/** SHA-256 of the ordered, fixed-size SHA-256 block digests. Not a conventional whole-file SHA-256. */
+export async function blockDigest(data: Blob): Promise<string> {
+  const hashes = new Uint8Array(Math.ceil(data.size / BLOCK_SIZE) * 32);
+  for (let i = 0; i < data.size; i += BLOCK_SIZE) {
+    const digest = await crypto.subtle.digest('SHA-256', await data.slice(i, i + BLOCK_SIZE).arrayBuffer());
+    hashes.set(new Uint8Array(digest), (i / BLOCK_SIZE) * 32);
+  }
+  const result = await crypto.subtle.digest('SHA-256', hashes);
+  return [...new Uint8Array(result)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+export async function fileDigest(data: Blob): Promise<string> {
+  return data.size > MEMORY_FILE_LIMIT ? blockDigest(data) : sha256Hex(data);
 }

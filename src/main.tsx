@@ -7,9 +7,11 @@ import {
 } from 'lucide-react';
 import {
   CHUNK_SIZE, MAX_BUFFERED, MAX_BATCH_BYTES, MAX_BATCH_FILES, ROOM_LENGTH, codeFromHash,
-  humanSize, isValidCode, pairingUrl, parseMeta, sanitizeFileName, sha256Hex, verifyReceivedParts, validateFileSelection,
+  humanSize, isValidCode, pairingUrl, parseMeta, sanitizeFileName, fileDigest, verifyReceivedParts, validateFileSelection,
+  MEMORY_FILE_LIMIT, MEMORY_SESSION_LIMIT, BLOCK_SIZE,
   type FileMeta,
 } from './lib/protocol';
+import { DiskSink } from './lib/disk';
 import './style.css';
 
 type Status = 'idle' | 'connecting' | 'waiting' | 'pairing' | 'connected' | 'disconnected';
@@ -17,12 +19,12 @@ type Transfer = '' | 'hashing' | 'offered' | 'sending' | 'receiving' | 'verifyin
 type Signal = { type: 'offer' | 'answer' | 'candidate'; sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
 type ServerMessage = { type: string; room?: string; initiator?: boolean; data?: Signal; message?: string };
 type Control = { type: string; id?: string } & Record<string, unknown>;
-type Outbound = { meta: FileMeta; file: File; started: boolean; index: number };
+type Outbound = { meta: FileMeta; file: File; started: boolean; index: number; acked?: number; waitingFor?: number };
 type QueueStage = 'queued' | 'hashing' | 'offered' | 'sending' | 'awaiting' | 'verified' | 'rejected' | 'failed';
 type QueueItem = { name: string; size: number; stage: QueueStage; progress: number };
 type Batch = { files: File[]; next: number; busy: boolean };
-type ReceivedItem = { id: string; name: string; url: string; sha256: string; size: number };
-type Inbound = { meta: FileMeta; approved: boolean; parts: BlobPart[]; bytes: number; verifying: boolean };
+type ReceivedItem = { id: string; name: string; url: string; sha256: string; size: number; mime: string; blockHash: boolean };
+type Inbound = { meta: FileMeta; approved: boolean; parts: BlobPart[]; bytes: number; verifying: boolean; disk?: DiskSink; writing?: boolean };
 
 // Never silently connect a publicly deployed page to the visitor's own localhost.
 // Local development still works without a .env file.
@@ -62,6 +64,8 @@ function App() {
   const cancelled = useRef(false);
   const downloadUrls = useRef<string[]>([]);
   const receivedBytes = useRef(0);
+  const memoryBytes = useRef(0);
+  const diskFiles = useRef<DiskSink[]>([]);
   const batch = useRef<Batch | null>(null);
   const connectionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const peerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -76,6 +80,9 @@ function App() {
     for (const url of downloadUrls.current) URL.revokeObjectURL(url);
     downloadUrls.current = [];
     receivedBytes.current = 0;
+    memoryBytes.current = 0;
+    for (const disk of diskFiles.current) void disk.dispose();
+    diskFiles.current = [];
     setReceivedFiles([]);
     setVerifiedDigest('');
   }
@@ -95,6 +102,7 @@ function App() {
     cancelled.current = true;
     stopBatch();
     outbound.current = null;
+    if (inbound.current?.disk) void inbound.current.disk.dispose();
     inbound.current = null;
     setIncoming(null);
     setTransfer('');
@@ -167,7 +175,8 @@ function App() {
     record.verifying = true;
     setTransfer('verifying');
     try {
-      const blob = await verifyReceivedParts(record.parts, record.meta);
+      const blob = record.disk ? await record.disk.finish() : await verifyReceivedParts(record.parts, record.meta);
+      if (record.disk && (blob.size !== record.meta.size || await fileDigest(blob) !== record.meta.sha256)) throw new Error('Large-file block digest or size mismatch');
       const actual = record.meta.sha256;
       if (inbound.current !== record) return;
       record.parts = [];
@@ -176,8 +185,9 @@ function App() {
       const url = URL.createObjectURL(blob);
       downloadUrls.current.push(url);
       receivedBytes.current += blob.size;
+      if (record.disk) diskFiles.current.push(record.disk); else memoryBytes.current += blob.size;
       setReceivedFiles(previous => [...previous, {
-        id: record.meta.id, name: record.meta.name, url, sha256: actual, size: blob.size,
+        id: record.meta.id, name: record.meta.name, url, sha256: actual, size: blob.size, mime: record.meta.mime, blockHash: !!record.meta.hashMode,
       }]);
       setVerifiedDigest(actual);
       setTransfer('complete');
@@ -186,6 +196,7 @@ function App() {
       void offerNextFile();
     } catch (err) {
       if (inbound.current === record) {
+        if (record.disk) void record.disk.dispose();
         inbound.current = null;
         setIncoming(null);
         setTransfer('');
@@ -203,6 +214,7 @@ function App() {
     setProgress(0);
     try {
       let offset = 0;
+      let lastPct = -1;
       while (offset < record.file.size) {
         if (outbound.current !== record || cancelled.current || channel.readyState !== 'open') throw new Error('Transfer interrupted');
         if (channel.bufferedAmount > MAX_BUFFERED) {
@@ -218,11 +230,19 @@ function App() {
         const next = Math.min(offset + CHUNK_SIZE, record.file.size);
         const buffer = await record.file.slice(offset, next).arrayBuffer();
         if (outbound.current !== record || channel.readyState !== 'open') throw new Error('Transfer interrupted');
+        if (record.meta.hashMode && (next % BLOCK_SIZE === 0 || next === record.file.size)) record.waitingFor = next;
         channel.send(buffer);
         offset = next;
         const pct = Math.round(100 * offset / record.file.size);
-        setProgress(pct);
-        markQueue(record.index, 'sending', pct);
+        if (pct !== lastPct) { lastPct = pct; setProgress(pct); markQueue(record.index, 'sending', pct); }
+        if (record.waitingFor === offset) {
+          const deadline = Date.now() + 60_000;
+          while ((record.acked || 0) < offset) {
+            if (outbound.current !== record || channel.readyState !== 'open' || Date.now() >= deadline) throw new Error('Disk transfer acknowledgement timed out');
+            await new Promise(resolve => setTimeout(resolve, 40));
+          }
+          record.waitingFor = undefined;
+        }
       }
       if (outbound.current === record) {
         setTransfer('awaiting');
@@ -245,7 +265,8 @@ function App() {
       if (!meta) { setError('Rejected invalid file metadata'); return; }
       if (inbound.current || outbound.current ||
           downloadUrls.current.length >= MAX_BATCH_FILES ||
-          receivedBytes.current + meta.size > MAX_BATCH_BYTES) {
+          receivedBytes.current + meta.size > MAX_BATCH_BYTES ||
+          (!meta.hashMode && memoryBytes.current + meta.size > MEMORY_SESSION_LIMIT)) {
         sendControl({ type: 'reject', id: meta.id }); return;
       }
       inbound.current = { meta, approved: false, parts: [], bytes: 0, verifying: false };
@@ -257,6 +278,7 @@ function App() {
     const id = message.id;
     if (typeof id !== 'string') return;
     const out = outbound.current;
+    if (message.type === 'block-ack' && out?.meta.id === id && out.started && out.meta.hashMode && typeof message.bytes === 'number' && message.bytes === out.waitingFor) { out.acked = message.bytes; return; }
     if (message.type === 'accept' && out?.meta.id === id) {
       if (out.started) return;
       out.started = true;
@@ -267,7 +289,7 @@ function App() {
       setTransfer('');
       setError('Receiver declined ' + out.meta.name + '. Continuing with the next file.');
       void offerNextFile();
-    } else if (message.type === 'verified' && out?.meta.id === id) {
+    } else if (message.type === 'verified' && out?.meta.id === id && out.started) {
       outbound.current = null;
       markQueue(out.index, 'verified', 100);
       setProgress(100);
@@ -279,20 +301,30 @@ function App() {
       markQueue(out.index, 'failed');
       stopBatch();
       setTransfer('');
-      setError('Receiver reported a SHA-256 mismatch. Batch stopped.');
+      setError('Receiver reported a integrity mismatch. Batch stopped.');
     }
   }
   function handleBinary(data: ArrayBuffer) {
     const record = inbound.current;
-    if (!record || !record.approved || record.verifying || record.bytes + data.byteLength > record.meta.size) {
+    if (!record || !record.approved || record.verifying || record.writing || data.byteLength === 0 || data.byteLength > CHUNK_SIZE || record.bytes + data.byteLength > record.meta.size || (record.meta.hashMode && !record.disk)) {
       setError('Unexpected file data; closed the connection.');
       dc.current?.close();
       return;
     }
+    if (record.disk && Math.floor(record.bytes / BLOCK_SIZE) !== Math.floor((record.bytes + data.byteLength - 1) / BLOCK_SIZE)) { setError('Invalid block boundary'); dc.current?.close(); return; }
     record.parts.push(data);
     record.bytes += data.byteLength;
     setProgress(record.meta.size ? Math.round(100 * record.bytes / record.meta.size) : 100);
-    if (record.bytes === record.meta.size) void finishIncoming(record);
+    if (record.disk && (record.bytes % BLOCK_SIZE === 0 || record.bytes === record.meta.size)) {
+      record.writing = true;
+      const parts = record.parts; record.parts = [];
+      void record.disk.write(parts).then(() => {
+        if (inbound.current !== record) return;
+        record.writing = false;
+        sendControl({type:'block-ack',id:record.meta.id,bytes:record.bytes});
+        if (record.bytes === record.meta.size) void finishIncoming(record);
+      }).catch(() => { if(inbound.current === record) { setError('Could not write to temporary storage. Check free space.'); dc.current?.close(); } });
+    } else if (!record.disk && record.bytes === record.meta.size) void finishIncoming(record);
   }
   function configureChannel(channel: RTCDataChannel) {
     dc.current = channel;
@@ -455,7 +487,7 @@ function App() {
     markQueue(index, 'hashing', 0);
     setError('');
     try {
-      const sha256 = await sha256Hex(file);
+      const sha256 = await fileDigest(file);
       if (cancelled.current || batch.current !== current || dc.current?.readyState !== 'open') return;
       if (outbound.current || inbound.current) return;
       const meta: FileMeta = {
@@ -463,6 +495,7 @@ function App() {
         id: [...crypto.getRandomValues(new Uint8Array(16))].map(n => n.toString(16).padStart(2, '0')).join(''),
         name: sanitizeFileName(file.name), size: file.size,
         mime: (file.type || 'application/octet-stream').slice(0, 120), sha256,
+        ...(file.size > MEMORY_FILE_LIMIT ? {hashMode:'sha256-blocks-v1' as const} : {}),
       };
       outbound.current = { meta, file, started: false, index };
       current.next += 1;
@@ -494,12 +527,19 @@ function App() {
     batch.current = { files: [...selected], next: 0, busy: false };
     void offerNextFile();
   }
-  function approve() {
+  async function approve() {
     const record = inbound.current;
     if (!record || record.approved) return;
     record.approved = true;
     setIncoming(null);
     setTransfer('receiving');
+    if (record.meta.hashMode) {
+      try {
+        const disk = await DiskSink.open();
+        if(inbound.current !== record) { void disk.dispose(); return; }
+        record.disk = disk;
+      } catch(err) { if(inbound.current === record) { inbound.current=null; setTransfer(''); setError(err instanceof Error?err.message:'Cannot open temporary storage'); sendControl({type:'reject',id:record.meta.id}); } return; }
+    }
     sendControl({ type: 'accept', id: record.meta.id });
     if (record.meta.size === 0) void finishIncoming(record);
   }
@@ -517,9 +557,9 @@ function App() {
     pairing: 'Establishing encrypted channel', connected: 'Encrypted data channel active', disconnected: 'Peer disconnected',
   };
   const transferLabels: Record<Exclude<Transfer, ''>, string> = {
-    hashing: 'Computing SHA-256 before sending', offered: 'Waiting for receiver approval', sending: 'Sending file data',
-    receiving: 'Receiving file data', verifying: 'Verifying SHA-256 checksum', awaiting: 'Waiting for receiver integrity check',
-    complete: 'SHA-256 verified — transfer complete',
+    hashing: 'Computing file integrity digest', offered: 'Waiting for receiver approval', sending: 'Sending file data',
+    receiving: 'Receiving file data', verifying: 'Verifying file integrity', awaiting: 'Waiting for receiver integrity check',
+    complete: 'Integrity verified — transfer complete',
   };
   const canOffer = status === 'connected' && selected.length > 0 && !batch.current && !outbound.current && !inbound.current && !['hashing','sending','verifying','awaiting','offered'].includes(transfer);
   const [copied, setCopied] = useState<'code' | 'link' | null>(null);
@@ -632,7 +672,7 @@ function App() {
             {selected.length > 0 && <div className="batch-selected" aria-label="Files ready to send">
               {selected.map((file, index) => <div key={index}><span>{index + 1}. {file.name}</span><span>{humanSize(file.size)}</span></div>)}
             </div>}
-            <div className="filebottom"><span><ShieldCheck size={17}/> SHA-256 per file</span><span>20 files · 200 MiB total · 100 MiB each</span></div>
+            <div className="filebottom"><span><ShieldCheck size={17}/> Integrity digest per file</span><span>20 files · 2 GiB total · 1 GiB per file (pilot)</span></div>
             <button className="sendbtn comic-button" onClick={offerFiles} disabled={!canOffer}><span><Send size={19}/> {uploadBusy || batch.current ? 'BATCH IN PROGRESS…' : 'SEND FILES & VERIFY'}</span><ArrowRight size={21}/></button>
             {queueRows.length > 0 && <div className="batch-results" aria-label="File transfer queue">
               <strong>TRANSFER QUEUE — {queueRows.filter(row => row.stage === 'verified').length}/{queueRows.length} VERIFIED</strong>
@@ -644,20 +684,20 @@ function App() {
             {status !== 'connected' && <p className="file-hint">Psst! Connect another device first to unlock sending.</p>}
           </section>
         </div>
-        {incoming && <section className="notice incoming" role="status"><div className="notice-icon"><FileUp size={25}/></div><div className="notice-copy"><span className="micro-label">INCOMING DELIVERY!</span><strong>{incoming.name}</strong><p>{humanSize(incoming.size)} · Sender-provided hash: {incoming.sha256.slice(0, 16)}…</p></div><div className="notice-actions"><button className="accept" onClick={approve}><Check size={18}/> ACCEPT</button><button className="decline" aria-label="Decline file" onClick={decline}><X size={19}/></button></div></section>}
+        {incoming && <section className="notice incoming" role="status"><div className="notice-icon"><FileUp size={25}/></div><div className="notice-copy"><span className="micro-label">INCOMING DELIVERY!</span><strong>{incoming.name}</strong><p>{humanSize(incoming.size)} · Sender-provided digest: {incoming.sha256.slice(0, 16)}…</p></div><div className="notice-actions"><button className="accept" onClick={approve}><Check size={18}/> ACCEPT</button><button className="decline" aria-label="Decline file" onClick={decline}><X size={19}/></button></div></section>}
         {transfer && <section className={'notice progress ' + (transfer === 'complete' ? 'is-complete' : '')} role="status" aria-live="polite">
           <div className="progressHead"><div><span className="micro-label">{transfer === 'complete' ? 'MISSION COMPLETE ✳' : 'CURRENT MISSION'}</span><strong>{transferLabels[transfer]}</strong></div><span className="progressNum">{progress}%</span></div>
           <div className="progressBar" role="progressbar" aria-label="Transfer progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><i style={{ width: progress + '%' }}/></div>
-          {verifiedDigest && <p className="digest">SHA-256 <code>{verifiedDigest}</code></p>}
+          {verifiedDigest && <p className="digest">Integrity digest <code>{verifiedDigest}</code></p>}
 
         </section>}
         {receivedFiles.length > 0 && <section className="batch-results received-results" aria-label="Verified received files">
           <strong>VERIFIED DOWNLOADS — {receivedFiles.length} FILE{receivedFiles.length === 1 ? '' : 'S'}</strong>
           {receivedFiles.map(file => <div className="batch-row" key={file.id}>
-            <span className="batch-name">{file.name} ({humanSize(file.size)})</span>
+            <span className="batch-name">{file.name} ({humanSize(file.size)}) · {file.blockHash ? 'Block digest' : 'SHA-256'}</span>
             <a href={file.url} download={file.name} className="batch-download"><Download size={16}/> Download</a>
           </div>)}
-          <p>Every file shown passed its own SHA-256 and size check.</p>
+          <p>Small files use SHA-256; large files use an ordered SHA-256 block digest. Both include a size check.</p>
         </section>}
         {error && <div className="error" role="alert"><AlertTriangle size={20}/><span>{error}</span><button aria-label="Dismiss error" onClick={() => setError('')}><X size={18}/></button></div>}
         <div className="safety-line"><ShieldCheck size={17}/><span>Built for file integrity, not identity verification. Share only with someone you trust.</span><button type="button" onClick={() => setShowHelp(!showHelp)} aria-expanded={showHelp}>HOW SAFE IS IT? <ChevronDown size={15}/></button></div>

@@ -77,3 +77,7 @@ See `SECURITY.md` for release gating.
 - No ZIP bundle, resume, multi-peer relay, encrypted identity verification, or streaming beyond the existing limits.
 - **Manual smoke test:** run `npm run signal` and `npm run dev`, pair two tabs, select three harmless files including a zero-byte file, approve the first, reject the second, approve the third, verify the two downloadable files, then disconnect mid-transfer and confirm unfinished queue rows fail.
 - Do not deploy this branch or claim production security until a live browser demonstration, updated dependency audit and independent validation have passed.
+
+## v0.5 STRiDE engineering pilot (unreleased)
+
+- Transfers up to 1 GiB per file and 2 GiB per selected batch, with a 20-file limit. The receiver still limits small in-memory files to 200 MiB per session. Larger files require a browser supporting origin-private writable file storage; they are written in bounded 4 MiB blocks, with an acknowledgement before the next block. Large-file integrity uses the SHA-256 digest of ordered SHA-256 block digests, NOT whole-file SHA-256. Small-file behavior is unchanged. Both peers must use this branch for the large-file protocol. Temporary disk files are cleaned up when a session is left normally; abrupt termination may leave orphan data in browser storage. Browser quotas, storage availability, mobile support and actual 1 GiB transfers remain to be validated. Do not use sensitive files or claim public release readiness.
