@@ -17,6 +17,7 @@ import {jpegPrivacy} from './lib/shield';
 import { Vault } from './Vault';
 import { CameraLink } from './CameraLink';
 import { makeSpaceKey, validSpaceKey, spaceId, spaceProof, equalProof } from './lib/space';
+import {devicePair,signDevice,verifyDevice} from './lib/deviceIdentity';
 import './style.css';
 
 type Status = 'idle' | 'connecting' | 'waiting' | 'pairing' | 'connected' | 'disconnected';
@@ -65,6 +66,13 @@ function App() {
   const [spaceKey,setSpaceKey]=useState('');
   const [spaceMode,setSpaceMode]=useState<'host'|'guest'|''>('');
   const [spaceVerified,setSpaceVerified]=useState(false);
+  const [deviceIdentity,setDeviceIdentity]=useState<{scope:string;id:string}|null>(null);
+  const [trusted,setTrusted]=useState(false);
+  const trustedAuto=useRef(false);
+  const [preview,setPreview]=useState<{id:string;src:string}|null>(null);
+  const [previewPending,setPreviewPending]=useState('');
+  const previewRequest=useRef('');
+  const previewBusy=useRef(false);
   const [catalog,setCatalog]=useState<{id:string;name:string;size:number}[]>([]);
   const spaceAuth=useRef<{key:string;role:'host'|'guest';verified:boolean;pending?:string;checking?:boolean;sent?:boolean;remoteReady?:boolean;announced?:boolean}|null>(null);
   const hostFiles=useRef(new Map<string,File>());
@@ -220,8 +228,9 @@ function App() {
     setTransfer('');
     setProgress(0);setRate(null);pauseRef.current=false;setPaused(false);
   }
+  function resetIdentity(){trustedAuto.current=false;setTrusted(false);setDeviceIdentity(null);setPreview(null);setPreviewPending('');previewRequest.current='';}
   function cleanup() {
-    spaceAuth.current=null;setSpaceMode('');setSpaceVerified(false);setCatalog([]);hostFiles.current.clear();setHostCount(0);
+    resetIdentity();spaceAuth.current=null;setSpaceMode('');setSpaceVerified(false);setCatalog([]);hostFiles.current.clear();setHostCount(0);
     peerDisk.current=false;
     setTapState('off');setChallenge('');setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
     clearTimers();
@@ -387,13 +396,26 @@ function App() {
   function publishCatalog(){
     sendControl({type:'space-list',items:[...hostFiles.current].map(([id,f])=>({id,name:sanitizeFileName(f.name).slice(0,80),size:f.size}))});
   }
+  async function announceIdentity(){
+    const auth=spaceAuth.current,p=pc.current,ch=dc.current;if(!auth?.announced||!p?.localDescription||!p.remoteDescription||!ch)return;
+    try{const scope=await spaceId(auth.key),pair=await devicePair(),signed=await signDevice(pair,scope,p.localDescription.sdp,p.remoteDescription.sdp);if(spaceAuth.current===auth&&dc.current===ch&&ch.readyState==='open')sendControl({type:'device-identity',...signed});}catch{}
+  }
+  async function receiveIdentity(message:Control){
+    const auth=spaceAuth.current,p=pc.current,ch=dc.current;if(!auth?.announced||!p?.localDescription||!p.remoteDescription||!ch)return;
+    try{const scope=await spaceId(auth.key),id=await verifyDevice(message.publicKey,message.signature,scope,p.remoteDescription.sdp,p.localDescription.sdp);if(!id||spaceAuth.current!==auth||dc.current!==ch||ch.readyState!=='open')return;let saved=false;try{saved=localStorage.getItem('dropmesh-trust:'+scope+':'+id)==='yes'}catch{}trustedAuto.current=saved;setTrusted(saved);setDeviceIdentity({scope,id});}catch{}
+  }
+  function toggleTrust(){if(!deviceIdentity||!spaceAuth.current?.announced)return;const next=!trusted;if(next&&!window.confirm('Remember this cryptographically identified device and automatically accept files from it in future personal-space sessions on this browser?'))return;try{const k='dropmesh-trust:'+deviceIdentity.scope+':'+deviceIdentity.id;if(next)localStorage.setItem(k,'yes');else localStorage.removeItem(k);trustedAuto.current=next;setTrusted(next);}catch{setError('Browser storage is unavailable. Device trust was not saved.');}}
+  async function sendPreview(id:string){
+    if(previewBusy.current||!spaceAuth.current?.announced)return;const f=hostFiles.current.get(id),channel=dc.current;if(!f||!(/^image\/(jpeg|png|webp|gif|avif)$/i.test(f.type))||f.size>20*1024**2){sendControl({type:'space-preview-unavailable',id});return;}
+    previewBusy.current=true;let bitmap:ImageBitmap|undefined;try{bitmap=await createImageBitmap(f);const canvas=document.createElement('canvas'),scale=Math.min(1,240/Math.max(bitmap.width,bitmap.height));canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));const ctx=canvas.getContext('2d');if(!ctx)throw Error('Preview unavailable');ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);const src=canvas.toDataURL('image/jpeg',0.65);if(dc.current!==channel||!spaceAuth.current?.announced||hostFiles.current.get(id)!==f)return;if(src.length>20000)throw Error('Preview too large');sendControl({type:'space-preview',id,src});}catch{if(dc.current===channel)sendControl({type:'space-preview-unavailable',id});}finally{bitmap?.close();previewBusy.current=false;}
+  }
   function announceSpace(){
     const auth=spaceAuth.current;
     if(!auth?.verified||!auth.remoteReady||auth.announced)return;
     auth.announced=true;
     sendControl({type:'hello',name:nameRef.current,diskBlocks:!!navigator.storage?.getDirectory});
     if(auth.role==='host')publishCatalog();
-    setSpaceVerified(true);setStatus('connected');setError('');
+    setSpaceVerified(true);setStatus('connected');setError('');void announceIdentity();
   }
   async function verifySpace(message:string){
     const auth=spaceAuth.current,peer=pc.current,channel=dc.current;
@@ -414,6 +436,9 @@ function App() {
       if(message.type==='space-proof'&&typeof message.proof==='string')void verifySpace(message.proof);
       return;
     }
+    if(message.type==='device-identity'){void receiveIdentity(message);return;}
+    if(message.type==='space-preview-request'&&spaceAuth.current?.role==='host'&&typeof message.id==='string'){void sendPreview(message.id);return;}
+    if((message.type==='space-preview'||message.type==='space-preview-unavailable')&&spaceAuth.current?.role==='guest'&&typeof message.id==='string'&&message.id===previewRequest.current){setPreviewPending('');previewRequest.current='';if(typeof message.src==='string'&&message.src.length<=20000&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(message.src))setPreview({id:message.id,src:message.src});else setError('Preview unavailable; use Request download for the original.');return;}
     if(typeof message.type==='string'&&message.type.startsWith('camera-')){cameraHandler.current?.(message);return;}
     if(message.type==='space-list'&&spaceAuth.current?.role==='guest'&&Array.isArray(message.items)){
       const items=message.items.slice(0,50).filter(x=>x&&typeof x==='object'&&typeof x.id==='string'&&/^[0-9a-f-]{36}$/.test(x.id)&&typeof x.name==='string'&&x.name.length<=80&&Number.isSafeInteger(x.size)&&x.size>=0);
@@ -441,7 +466,7 @@ function App() {
       setIncoming(meta);
       setTransfer('');
       setProgress(0);
-      if(sessionConsentRef.current) void approve();
+      if(sessionConsentRef.current||trustedAuto.current) void approve();
       return;
     }
     const id = message.id;
@@ -527,7 +552,7 @@ function App() {
     channel.onclose = () => {
       if (channel !== dc.current) return;
       resetTransfer();
-      peerDisk.current=false;sessionConsentRef.current=false;setSessionConsent(false);if(spaceAuth.current){Object.assign(spaceAuth.current,{verified:false,sent:false,remoteReady:false,announced:false,pending:undefined,checking:false});setSpaceVerified(false);setCatalog([]);}
+      resetIdentity();peerDisk.current=false;sessionConsentRef.current=false;setSessionConsent(false);if(spaceAuth.current){Object.assign(spaceAuth.current,{verified:false,sent:false,remoteReady:false,announced:false,pending:undefined,checking:false});setSpaceVerified(false);setCatalog([]);}
       setStatus(s => s === 'connected' ? 'disconnected' : s);
     };
     channel.onerror = () => setError('Data channel error');
@@ -616,7 +641,7 @@ function App() {
           dc.current = null;
           pc.current = null;
           resetTransfer();
-          setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
+          resetIdentity();setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
           if(spaceAuth.current){Object.assign(spaceAuth.current,{verified:false,sent:false,remoteReady:false,announced:false,pending:undefined,checking:false});setSpaceVerified(false);setCatalog([]);}
           setStatus('waiting');
           setError('Other device disconnected. You can wait for another device.');
@@ -900,7 +925,7 @@ function App() {
       <section className="device-radar personal-space"><div className="radar-head"><div><span className="micro-label">PERSONAL CLOUD / DEVICE SPACE</span><h2>Your own devices. One key.</h2><p>Access explicitly shared files from an online device, without an account or server file storage.</p></div><LockKeyhole size={26}/></div>
         {status==='idle'&&<><div className="space-key-row"><input type="password" aria-label="Permanent personal access key" autoComplete="off" value={spaceKey} onChange={e=>setSpaceKey(e.target.value)} placeholder="Enter permanent personal key"/><button className="mini-action" onClick={()=>setSpaceKey(makeSpaceKey())}>Generate key</button><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void navigator.clipboard.writeText(spaceKey).catch(()=>setError('Copy failed.'))}>Copy key</button></div><p className="vault-note">Back up your key somewhere safe before connecting. This is a separate 256-bit key, not the short room code. No key recovery.</p><div className="selection-tools media-tools"><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void connectSpace('host')}>Host my device</button><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void connectSpace('guest')}>Access my device</button></div></>}
         {spaceMode==='host'&&<><p>{spaceVerified?'Personal device authenticated.':'Keep this host tab open. Waiting for your other device.'}</p><input ref={spacePicker} type="file" multiple hidden onChange={e=>{chooseHostFiles(Array.from(e.target.files||[]));e.target.value=''}}/><div className="media-tools"><button className="mini-action" onClick={()=>spacePicker.current?.click()}>Choose files for remote access ({hostCount})</button><button className="mini-action" onClick={()=>{hostFiles.current.clear();setHostCount(0);if(spaceVerified)publishCatalog()}}>Stop sharing catalog</button></div></>}
-        {spaceMode==='guest'&&<><p>{spaceVerified?'Personal device authenticated.':'Connecting to your online device…'}</p>{spaceVerified&&catalog.length===0&&<p>No files have been shared by the host.</p>}{catalog.map(f=><div className="batch-row" key={f.id}><span>{f.name} · {humanSize(f.size)}</span><button className="mini-action" disabled={!!inbound.current||!!outbound.current||!!batch.current} onClick={()=>sendControl({type:'space-get',id:f.id})}>Request download</button></div>)}</>}
+        {spaceMode==='guest'&&<><p>{spaceVerified?'Personal device authenticated.':'Connecting to your online device…'}</p>{spaceVerified&&catalog.length===0&&<p>No files have been shared by the host.</p>}{catalog.map(f=><div className="batch-row" key={f.id}><span>{f.name} · {humanSize(f.size)}{preview?.id===f.id&&<img className="remote-preview" src={preview.src} alt="Remote photo preview"/>}</span><button className="mini-action" onClick={()=>{previewRequest.current=f.id;setPreviewPending(f.id);setPreview(null);sendControl({type:'space-preview-request',id:f.id});setTimeout(()=>{if(previewRequest.current===f.id){previewRequest.current='';setPreviewPending('');}},10000)}}>{previewPending===f.id?'Loading…':'Preview photo'}</button><button className="mini-action" disabled={!!inbound.current||!!outbound.current||!!batch.current} onClick={()=>sendControl({type:'space-get',id:f.id})}>Request download</button></div>)}</>}
         <p className="vault-note">Host must stay online. Only selected files are accessible; this is not always-online cloud storage. Requires updated signaling backend.</p>
       </section>
       <section className="desk" id="transfer-desk" aria-label="Transfer desk">
@@ -972,7 +997,7 @@ function App() {
           </section>
         </div>
         {status==='connected'&&<><section className="notice clipboard-panel"><h3>DropPulse / Network diagnostics</h3><p>Path: {pulse?.path||'Measuring'} · Round-trip latency: {pulse?.rtt==null?'Unavailable':pulse.rtt+' ms'} · Queued data: {humanSize(pulse?.buffer||0)}</p><p>These are browser-reported measurements, not a Wi-Fi speed test. Some networks require a relay.</p></section><CameraLink handler={cameraHandler} send={sendControl}/></>}
-        {status==='connected'&&<section className="notice clipboard-panel"><h3>File requests & receiving</h3><p>Request photos or documents from your connected device. No remote file access is granted.</p><input aria-label="File request" className="request-input" maxLength={500} value={requestText} onChange={e=>setRequestText(e.target.value)} placeholder="e.g. Send me today's photos"/><button disabled={!requestText.trim()} onClick={()=>{sendControl({type:'file-request',text:requestText});setRequestText('')}}>Request files</button>{peerRequest&&<p><strong>Peer requests:</strong> {peerRequest} <button onClick={()=>{setPeerRequest('');fileInput.current?.click()}}>Choose files</button></p>}<label className="option-line"><input type="checkbox" checked={sessionConsent} onChange={e=>{sessionConsentRef.current=e.target.checked;setSessionConsent(e.target.checked)}}/> Accept files automatically from this connected device until disconnect</label><p>Only enable for a device you recognize. This is session consent, not permanent identity authentication.</p></section>}
+        {status==='connected'&&<section className="notice clipboard-panel"><h3>File requests & receiving</h3><p>Request photos or documents from your connected device. No remote file access is granted.</p><input aria-label="File request" className="request-input" maxLength={500} value={requestText} onChange={e=>setRequestText(e.target.value)} placeholder="e.g. Send me today's photos"/><button disabled={!requestText.trim()} onClick={()=>{sendControl({type:'file-request',text:requestText});setRequestText('')}}>Request files</button>{peerRequest&&<p><strong>Peer requests:</strong> {peerRequest} <button onClick={()=>{setPeerRequest('');fileInput.current?.click()}}>Choose files</button></p>}<label className="option-line"><input type="checkbox" checked={sessionConsent} onChange={e=>{sessionConsentRef.current=e.target.checked;setSessionConsent(e.target.checked)}}/> Accept files automatically from this connected device until disconnect</label><p>Only enable for a device you recognize. This is session consent, not permanent identity authentication.</p>{deviceIdentity&&<div className="trust-device"><p>Authenticated personal device · fingerprint {deviceIdentity.id.slice(0,12)}…</p><button className="mini-action" onClick={toggleTrust}>{trusted?'Forget trusted device / stop auto-accept':'Remember this device and auto-accept'}</button><p>Trust is saved only on this browser and scoped to your personal key. Forget it here or clear site data to revoke.</p></div>}</section>}
         {status==='connected'&&<section className="notice clipboard-panel"><h3><Clipboard size={19}/> Universal clipboard</h3><p>Send text or a link to your connected peer. Nothing is copied automatically.</p><textarea aria-label="Text to share" maxLength={2000} value={clipboardText} onChange={e=>setClipboardText(e.target.value)}/><button disabled={!clipboardText.trim()} onClick={()=>sendControl({type:'clipboard',text:clipboardText})}>Send text</button>{peerText&&<div className="peer-text"><p>{peerText}</p><button onClick={()=>void navigator.clipboard.writeText(peerText).catch(()=>setError('Copy failed; select and copy the text manually.'))}>Copy received text</button></div>}</section>}
         {incoming && <section className="notice incoming" role="status"><div className="notice-icon"><FileUp size={25}/></div><div className="notice-copy"><span className="micro-label">Incoming transfer</span><strong>{incoming.name}</strong><p>{humanSize(incoming.size)} · Sender-provided digest: {incoming.sha256.slice(0, 16)}…</p></div><div className="notice-actions"><button className="accept" onClick={approve}><Check size={18}/> ACCEPT</button><button className="decline" aria-label="Decline file" onClick={decline}><X size={19}/></button></div></section>}
         {transfer && <section className={'notice progress ' + (transfer === 'complete' ? 'is-complete' : '')} role="status" aria-live="polite">
@@ -1020,4 +1045,5 @@ function App() {
   </div>;
 }
 
+if(import.meta.env.PROD&&'serviceWorker' in navigator)window.addEventListener('load',()=>{void navigator.serviceWorker.register('/sw.js').catch(()=>{})});
 createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);

@@ -1,0 +1,3 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {signDevice,verifyDevice} from '../src/lib/deviceIdentity.ts';
+const sdp=n=>'v=0\r\na=fingerprint:sha-256 '+Array(32).fill(n).join(':')+'\r\n';
+test('device identity signatures bind scope and direction to the live peer connection',async()=>{const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign','verify']);const a=sdp('AB'),b=sdp('CD');const s=await signDevice(pair,'scope',a,b);assert.match(await verifyDevice(s.publicKey,s.signature,'scope',a,b),/^[a-f0-9]{64}$/);assert.equal(await verifyDevice(s.publicKey,s.signature,'scope',b,a),null);assert.equal(await verifyDevice(s.publicKey,s.signature,'different',a,b),null);});

@@ -1,0 +1,13 @@
+import {fingerprints} from './space.ts';
+const hex=(a:Uint8Array)=>Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');
+const data=(scope:string,local:string,remote:string)=>new TextEncoder().encode('dropmesh-device-v1:'+scope+':'+fingerprints(local)+':'+fingerprints(remote));
+let pending:Promise<CryptoKeyPair>|undefined;
+function db():Promise<IDBDatabase>{return new Promise((resolve,reject)=>{const r=indexedDB.open('dropmesh-device-v1',1);r.onupgradeneeded=()=>r.result.createObjectStore('keys');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
+async function loadPair():Promise<CryptoKeyPair>{const d=await db();try{const old=await new Promise<CryptoKeyPair|undefined>((resolve,reject)=>{const r=d.transaction('keys').objectStore('keys').get('identity');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});if(old)return old;const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign','verify']);return await new Promise<CryptoKeyPair>((resolve,reject)=>{const t=d.transaction('keys','readwrite'),store=t.objectStore('keys');let chosen=pair;const r=store.get('identity');r.onsuccess=()=>{if(r.result)chosen=r.result;else store.add(pair,'identity');};t.oncomplete=()=>resolve(chosen);t.onabort=()=>reject(t.error);t.onerror=()=>reject(t.error);});}finally{d.close();}}
+export function devicePair(){return pending??=loadPair().catch(e=>{pending=undefined;throw e;});}
+export async function signDevice(pair:CryptoKeyPair,scope:string,local:string,remote:string){return {publicKey:await crypto.subtle.exportKey('jwk',pair.publicKey),signature:hex(new Uint8Array(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey,data(scope,local,remote))))};}
+export async function verifyDevice(publicKey:unknown,signature:unknown,scope:string,remote:string,local:string):Promise<string|null>{
+ if(!publicKey||typeof publicKey!=='object'||typeof signature!=='string'||!(/^[a-f0-9]{128}$/).test(signature))return null;
+ const j=publicKey as JsonWebKey;if(j.kty!=='EC'||j.crv!=='P-256'||typeof j.x!=='string'||typeof j.y!=='string'||!(/^[a-zA-Z0-9_-]{43}$/).test(j.x)||!(/^[a-zA-Z0-9_-]{43}$/).test(j.y)||j.d)return null;
+ try{const pub=await crypto.subtle.importKey('jwk',{kty:'EC',crv:'P-256',x:j.x,y:j.y,ext:true},{name:'ECDSA',namedCurve:'P-256'},false,['verify']);const sig=Uint8Array.from(signature.match(/../g)!,v=>parseInt(v,16));if(!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},pub,sig,data(scope,remote,local)))return null;return hex(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(j.x+':'+j.y))));}catch{return null;}
+}
