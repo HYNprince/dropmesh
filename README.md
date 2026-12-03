@@ -19,3 +19,5 @@ Node 22.16+, npm ci, npm run signal, npm run dev, npm test. See DEPLOY.md for ex
 
 ### In-app QR reader
 Scan an existing DropMesh pairing QR with your camera or choose an image/screenshot. jsQR is bundled locally, so camera images are not sent to a third-party service. Supports both production origins and the current page origin, accepts 8/12-character room codes, never opens arbitrary URLs, and requires explicit Join. Camera stops on scan, dismiss or backgrounding. Device permission and camera testing are still required.
+
+The decorative device radar has been removed; device naming and experimental DropTap controls are located in the connection panel. DropMesh does not automatically discover nearby devices. Use QR, room codes or direct manual pairing instead.
