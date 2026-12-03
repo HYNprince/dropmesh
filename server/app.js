@@ -187,6 +187,22 @@ export function createSignalingServer({
       if(msg.type==='tap-pulse'){matchTap(ws,ip);return;}
       if(msg.type==='tap-confirm'){confirmTap(ws,msg.challenge);return;}
       if(msg.type==='tap-cancel'){clearTap(ws);reply(ws,{type:'tap-cancelled'});return;}
+      if(msg.type==='space-host'||msg.type==='space-join'){
+        clearTap(ws);
+        if(clients.has(ws)||typeof msg.space!=='string'||!(/^[0-9a-f]{64}$/).test(msg.space))return reply(ws,{type:'error',message:'Invalid personal space'});
+        const code='space:'+msg.space;
+        if(msg.type==='space-host'){
+          if(rooms.has(code))return reply(ws,{type:'error',message:'Personal space already online'});
+          rooms.set(code,{host:ws,guest:null,createdAt:Date.now(),personal:true});
+          clients.set(ws,{code,role:'host'});reply(ws,{type:'space-hosted'});return;
+        }
+        const window=joinAttempts.get(ip)||{count:0,startedAt:Date.now()};joinAttempts.set(ip,window);
+        if(!rate(window,Date.now(),15))return reply(ws,{type:'error',message:'Too many join attempts'});
+        const room=rooms.get(code);
+        if(!room||room.guest)return reply(ws,{type:'error',message:'Personal space is offline or busy'});
+        room.guest=ws;clients.set(ws,{code,role:'guest'});
+        reply(ws,{type:'space-joined'});reply(room.host,{type:'peer-ready',initiator:true});reply(ws,{type:'peer-ready',initiator:false});return;
+      }
       if (msg.type === 'create') {
         clearTap(ws);
         if (clients.has(ws)) return reply(ws, { type: 'error', message: 'Leave your room first' });
@@ -241,7 +257,7 @@ export function createSignalingServer({
   const heartbeat = setInterval(() => {
     const now = Date.now();
     for (const [code, room] of rooms) {
-      if (!room.guest && now - room.createdAt >= roomTtlMs) prune(room, code);
+      if (!room.personal && !room.guest && now - room.createdAt >= roomTtlMs) prune(room, code);
     }
     for (const ws of wss.clients) {
       if (!ws.alive) { ws.terminate(); continue; }

@@ -13,6 +13,7 @@ import {
 } from './lib/protocol';
 import { DiskSink } from './lib/disk';
 import { Vault } from './Vault';
+import { makeSpaceKey, validSpaceKey, spaceId, spaceProof, equalProof } from './lib/space';
 import './style.css';
 
 type Status = 'idle' | 'connecting' | 'waiting' | 'pairing' | 'connected' | 'disconnected';
@@ -49,6 +50,14 @@ function MediaThumb({file}:{file:File}){
 }
 function App() {
   const [view, setView] = useState<'transfer' | 'vault'>('transfer');
+  const [spaceKey,setSpaceKey]=useState('');
+  const [spaceMode,setSpaceMode]=useState<'host'|'guest'|''>('');
+  const [spaceVerified,setSpaceVerified]=useState(false);
+  const [catalog,setCatalog]=useState<{id:string;name:string;size:number}[]>([]);
+  const spaceAuth=useRef<{key:string;role:'host'|'guest';verified:boolean;pending?:string;checking?:boolean}|null>(null);
+  const hostFiles=useRef(new Map<string,File>());
+  const spacePicker=useRef<HTMLInputElement|null>(null);
+  const [hostCount,setHostCount]=useState(0);
   const [tapState,setTapState]=useState<'off'|'arming'|'armed'|'match'|'confirmed'>('off');
   const [challenge,setChallenge]=useState('');
   const [peerName,setPeerName]=useState('');
@@ -153,6 +162,7 @@ function App() {
     setProgress(0);
   }
   function cleanup() {
+    spaceAuth.current=null;setSpaceMode('');setSpaceVerified(false);setCatalog([]);hostFiles.current.clear();setHostCount(0);
     peerDisk.current=false;
     setTapState('off');setChallenge('');setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
     clearTimers();
@@ -305,7 +315,39 @@ function App() {
       }
     }
   }
+  function publishCatalog(){
+    sendControl({type:'space-list',items:[...hostFiles.current].map(([id,f])=>({id,name:sanitizeFileName(f.name).slice(0,80),size:f.size}))});
+  }
+  async function verifySpace(message:string){
+    const auth=spaceAuth.current,peer=pc.current,channel=dc.current;
+    if(!auth||auth.verified||auth.checking||!peer||!channel)return;
+    if(!peer.localDescription||!peer.remoteDescription){auth.pending=message;return;}
+    auth.checking=true;
+    try{
+      const expected=await spaceProof(auth.key,peer.localDescription.sdp,peer.remoteDescription.sdp,auth.role==='host'?'guest':'host');
+      if(spaceAuth.current!==auth||dc.current!==channel)return;
+      if(!equalProof(expected,message))throw Error('Personal key verification failed');
+      auth.verified=true;setSpaceVerified(true);setStatus('connected');setError('');
+      sendControl({type:'hello',name:nameRef.current,diskBlocks:!!navigator.storage?.getDirectory});
+      if(auth.role==='host')publishCatalog();
+    }catch(e){if(spaceAuth.current===auth){setError(e instanceof Error?e.message:'Personal space verification failed');channel.close();}}
+    finally{auth.checking=false;}
+  }
   function handleControl(message: Control) {
+    if(spaceAuth.current && !spaceAuth.current.verified){
+      if(message.type==='space-proof'&&typeof message.proof==='string')void verifySpace(message.proof);
+      return;
+    }
+    if(message.type==='space-list'&&spaceAuth.current?.role==='guest'&&Array.isArray(message.items)){
+      const items=message.items.slice(0,50).filter(x=>x&&typeof x==='object'&&typeof x.id==='string'&&/^[0-9a-f-]{36}$/.test(x.id)&&typeof x.name==='string'&&x.name.length<=80&&Number.isSafeInteger(x.size)&&x.size>=0);
+      setCatalog(items);return;
+    }
+    if(message.type==='space-get'&&spaceAuth.current?.role==='host'&&typeof message.id==='string'){
+      const file=hostFiles.current.get(message.id);
+      if(!file||batch.current||outbound.current||inbound.current){sendControl({type:'space-busy'});return;}
+      beginBatch([file]);return;
+    }
+    if(message.type==='space-busy'){setError('Personal device is busy or file is unavailable. Try again.');return;}
     if(message.type==='hello' && typeof message.name==='string'){peerDisk.current=message.diskBlocks===true;setPeerName(message.name.replace(/[\u0000-\u001f\u007f]/g,'').slice(0,40)||'Connected device');return;}
     if(message.type==='file-request' && typeof message.text==='string' && message.text.length<=500){setPeerRequest(message.text);return;}
     if(message.type==='clipboard' && typeof message.text==='string' && message.text.length<=2000){setPeerText(message.text);return;}
@@ -382,34 +424,48 @@ function App() {
     dc.current = channel;
     channel.binaryType = 'arraybuffer';
     channel.bufferedAmountLowThreshold = 64 * 1024;
-    channel.onopen = () => {
+    channel.onopen = async () => {
       if (peerTimer.current) clearTimeout(peerTimer.current);
       peerTimer.current = null;
-      setStatus('connected');
       setTapState('off');
+      const auth=spaceAuth.current;
+      if(auth){
+        try{
+          const peer=pc.current;
+          if(!peer?.localDescription||!peer.remoteDescription)throw Error('Missing peer fingerprint');
+          const proof=await spaceProof(auth.key,peer.localDescription.sdp,peer.remoteDescription.sdp,auth.role);
+          if(spaceAuth.current!==auth||dc.current!==channel||channel.readyState!=='open')return;
+          channel.send(JSON.stringify({type:'space-proof',proof}));
+          if(auth.pending)void verifySpace(auth.pending);
+          if(!auth.verified)peerTimer.current=setTimeout(()=>{if(spaceAuth.current===auth&&!auth.verified){setError('Personal key verification timed out');channel.close();setStatus('disconnected');}},15000);
+        }catch{setError('Could not authenticate personal device');channel.close();}
+        return;
+      }
+      setStatus('connected');
       channel.send(JSON.stringify({type:'hello',name:nameRef.current,diskBlocks:!!navigator.storage?.getDirectory}));
       setError('');
     };
     channel.onclose = () => {
       if (channel !== dc.current) return;
       resetTransfer();
-      peerDisk.current=false;sessionConsentRef.current=false;setSessionConsent(false);
+      peerDisk.current=false;sessionConsentRef.current=false;setSessionConsent(false);if(spaceAuth.current){spaceAuth.current.verified=false;setSpaceVerified(false);setCatalog([]);}
       setStatus(s => s === 'connected' ? 'disconnected' : s);
     };
     channel.onerror = () => setError('Data channel error');
     channel.onmessage = e => {
       if (typeof e.data === 'string') {
-        if (e.data.length > 16000) return;
+        if (e.data.length > 32000) return;
         try { const parsed: unknown = JSON.parse(e.data); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) handleControl(parsed as Control); }
         catch { setError('Ignored invalid control message'); }
       } else if (e.data instanceof ArrayBuffer) handleBinary(e.data);
     };
   }
-  function start(mode: 'create' | 'join' | 'tap', code?: string) {
+  function start(mode: 'create' | 'join' | 'tap' | 'space-host' | 'space-join', code?: string, personalKey?:string) {
     const configError = validateSignalUrl();
     if (configError) { setError(configError); setStatus('idle'); return; }
     if (mode === 'join' && (!code || !isValidCode(code))) { setError('Enter a valid 8-character pairing code (12-character legacy codes accepted).'); return; }
     cleanup();
+    if(personalKey&&(mode==='space-host'||mode==='space-join')){const role=mode==='space-host'?'host':'guest';spaceAuth.current={key:personalKey,role,verified:false};setSpaceMode(role);}
     cancelled.current = false;
     clearReceived();
     setQueueRows([]);
@@ -433,7 +489,7 @@ function App() {
     socket.onopen = () => {
       if (connectionTimer.current) clearTimeout(connectionTimer.current);
       connectionTimer.current = null;
-      socket.send(JSON.stringify(mode === 'tap' ? {type:'tap-arm'} : mode === 'create' ? { type: 'create' } : { type: 'join', room: code }));
+      socket.send(JSON.stringify(mode==='space-host'||mode==='space-join'?{type:mode,space:code}:mode === 'tap' ? {type:'tap-arm'} : mode === 'create' ? { type: 'create' } : { type: 'join', room: code }));
     };
     socket.onerror = () => { if (socket === ws.current) setError('Cannot reach signaling server. Verify your server URL and network.'); };
     socket.onclose = () => {
@@ -448,7 +504,8 @@ function App() {
       let message: ServerMessage;
       try { message = JSON.parse(e.data); } catch { return; }
       try {
-        if(message.type==='tap-armed'){
+        if(message.type==='space-hosted'||message.type==='space-joined'){setStatus('waiting');}
+        else if(message.type==='tap-armed'){
           setTapState('armed');setStatus('waiting');tapEnabled.current=true;motionBaseline.current=null;lastMotion.current=0;
           tapDeadline.current=setTimeout(()=>{if(ws.current===socket){cleanup();setStatus('idle');setError('DropTap timed out. Try again or use QR pairing.');}},30000);
         }else if(message.type==='tap-match' && message.challenge){
@@ -481,6 +538,7 @@ function App() {
           pc.current = null;
           resetTransfer();
           setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
+          if(spaceAuth.current){spaceAuth.current.verified=false;spaceAuth.current.pending=undefined;setSpaceVerified(false);setCatalog([]);}
           setStatus('waiting');
           setError('Other device disconnected. You can wait for another device.');
         } else if (message.type === 'peer-ready') {
@@ -557,6 +615,19 @@ function App() {
     setQueueRows([]);
     setError('');
   }
+  async function connectSpace(role:'host'|'guest'){
+    if(status!=='idle')return;
+    const key=spaceKey.trim().toLowerCase();
+    if(!validSpaceKey(key)){setError('Enter your full 64-character personal key.');return;}
+    try{start(role==='host'?'space-host':'space-join',await spaceId(key),key);setSpaceKey('');}catch{setError('Could not initialize personal space');}
+  }
+  function chooseHostFiles(files:File[]){
+    const merged=[...hostFiles.current.values(),...files];
+    if(merged.length>50||validateFileSelection(merged)){setError('Personal device catalog accepts up to 50 files within transfer limits.');return;}
+    for(const file of files)hostFiles.current.set(crypto.randomUUID(),file);
+    setHostCount(hostFiles.current.size);
+    if(spaceAuth.current?.verified)publishCatalog();
+  }
   function chooseFiles(files: File[]) {
     if (batch.current || outbound.current || inbound.current) {
       setError('Finish the active transfer before changing the selected files.');
@@ -616,19 +687,19 @@ function App() {
       current.busy = false;
     }
   }
-  function offerFiles() {
-    if (status !== 'connected' || !selected.length || batch.current || outbound.current || inbound.current ||
-        dc.current?.readyState !== 'open') return;
-    const problem = validateFileSelection(selected);
+  function offerFiles(){if(status==='connected')beginBatch(selected);}
+  function beginBatch(files:File[]) {
+    if (!files.length || batch.current || outbound.current || inbound.current || dc.current?.readyState !== 'open' || (spaceAuth.current&&!spaceAuth.current.verified)) return;
+    const problem = validateFileSelection(files);
     if (problem) { setError(problem); return; }
     cancelled.current = false;
     setError('');
     setVerifiedDigest('');
     batchDigests.current.clear();setVerifiedRows([]);
-    setQueueRows(selected.map(file => ({
+    setQueueRows(files.map(file => ({
       name: file.name, size: file.size, stage: 'queued' as const, progress: 0,
     })));
-    batch.current = { files: [...selected], next: 0, busy: false };
+    batch.current = { files: [...files], next: 0, busy: false };
     void offerNextFile();
   }
   async function approve() {
@@ -743,6 +814,12 @@ function App() {
         </div>
         <div className="radar-actions"><label>Device name <input maxLength={40} value={localName} onChange={e=>{setLocalName(e.target.value);if(status==='connected')sendControl({type:'hello',name:e.target.value,diskBlocks:!!navigator.storage?.getDirectory});}}/></label><button disabled={status!=='idle'} onClick={()=>void beginTap()}><Radio size={17}/> DropTap (experimental)</button></div>
         {tapState!=='off'&&<div className="tap-box" role="status">{tapState==='arming'?'Connecting to pairing service…':tapState==='armed'?'On both phones, enable DropTap and gently touch them together. Matching is experimental.':<><strong>Compare this code on both screens: {challenge}</strong><p>Only confirm if you recognize the other device and the codes match. This is not cryptographic identity verification.</p><button disabled={tapState==='confirmed'} onClick={confirmPhysicalTap}>{tapState==='confirmed'?'Waiting for other device…':'Codes match — connect'}</button></>}<button onClick={leave}>Cancel</button></div>}
+      </section>
+      <section className="device-radar personal-space"><div className="radar-head"><div><span className="micro-label">PERSONAL CLOUD / DEVICE SPACE</span><h2>Your own devices. One key.</h2><p>Access explicitly shared files from an online device, without an account or server file storage.</p></div><LockKeyhole size={26}/></div>
+        {status==='idle'&&<><div className="space-key-row"><input type="password" aria-label="Permanent personal access key" autoComplete="off" value={spaceKey} onChange={e=>setSpaceKey(e.target.value)} placeholder="Enter permanent personal key"/><button className="mini-action" onClick={()=>setSpaceKey(makeSpaceKey())}>Generate key</button><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void navigator.clipboard.writeText(spaceKey).catch(()=>setError('Copy failed.'))}>Copy key</button></div><p className="vault-note">Back up your key somewhere safe before connecting. This is a separate 256-bit key, not the short room code. No key recovery.</p><div className="selection-tools media-tools"><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void connectSpace('host')}>Host my device</button><button className="mini-action" disabled={!validSpaceKey(spaceKey)} onClick={()=>void connectSpace('guest')}>Access my device</button></div></>}
+        {spaceMode==='host'&&<><p>{spaceVerified?'Personal device authenticated.':'Keep this host tab open. Waiting for your other device.'}</p><input ref={spacePicker} type="file" multiple hidden onChange={e=>{chooseHostFiles(Array.from(e.target.files||[]));e.target.value=''}}/><div className="media-tools"><button className="mini-action" onClick={()=>spacePicker.current?.click()}>Choose files for remote access ({hostCount})</button><button className="mini-action" onClick={()=>{hostFiles.current.clear();setHostCount(0);if(spaceVerified)publishCatalog()}}>Stop sharing catalog</button></div></>}
+        {spaceMode==='guest'&&<><p>{spaceVerified?'Personal device authenticated.':'Connecting to your online device…'}</p>{spaceVerified&&catalog.length===0&&<p>No files have been shared by the host.</p>}{catalog.map(f=><div className="batch-row" key={f.id}><span>{f.name} · {humanSize(f.size)}</span><button className="mini-action" disabled={!!inbound.current||!!outbound.current||!!batch.current} onClick={()=>sendControl({type:'space-get',id:f.id})}>Request download</button></div>)}</>}
+        <p className="vault-note">Host must stay online. Only selected files are accessible; this is not always-online cloud storage. Requires updated signaling backend.</p>
       </section>
       <section className="desk" id="transfer-desk" aria-label="Transfer desk">
         <div className="desk-heading">
