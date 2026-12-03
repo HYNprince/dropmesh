@@ -16,6 +16,7 @@ import {encodePair,parsePair,gatherIce,type PairPacket} from './lib/manualPair';
 import {writeZip} from './lib/zip';
 import {jpegPrivacy} from './lib/shield';
 import { Vault } from './Vault';
+import { CloudGallery } from './CloudGallery';
 import { CameraLink } from './CameraLink';
 import { QrScanner } from './QrScanner';
 import { makeSpaceKey, validSpaceKey, spaceId, spaceProof, equalProof } from './lib/space';
@@ -944,7 +945,7 @@ function App() {
     </header>
 
     <main>
-      {view==='vault' && <section className="vault-workspace"><span className="eyebrow">PRIVATE MEDIA</span><h1>Your private gallery.</h1><Vault received={receivedFiles}/></section>}
+      {view==='vault' && <section className="vault-workspace"><span className="eyebrow">PRIVATE MEDIA</span><h1>Your private gallery.</h1><CloudGallery received={receivedFiles}/><Vault received={receivedFiles}/></section>}
       <div hidden={view!=='transfer'}>
       <section className="hero" aria-labelledby="hero-title">
         <div className="hero-copy">
