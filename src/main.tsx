@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import QRCode from 'qrcode';
 import {
   ArrowRight, AlertTriangle, Check, ChevronDown, Clock3, Copy, Download, FileUp, FolderOpen,
-  Link2, LockKeyhole, QrCode, ScanLine, Send, ShieldCheck, Smartphone, X, Zap,
+  Link2, LockKeyhole, QrCode, ScanLine, Send, ShieldCheck, Smartphone, Monitor, Radio, Clipboard, X, Zap,
 } from 'lucide-react';
 import {
   CHUNK_SIZE, MAX_BUFFERED, MAX_BATCH_BYTES, MAX_BATCH_FILES, ROOM_LENGTH, codeFromHash,
@@ -18,7 +18,7 @@ import './style.css';
 type Status = 'idle' | 'connecting' | 'waiting' | 'pairing' | 'connected' | 'disconnected';
 type Transfer = '' | 'hashing' | 'offered' | 'sending' | 'receiving' | 'verifying' | 'awaiting' | 'complete';
 type Signal = { type: 'offer' | 'answer' | 'candidate'; sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
-type ServerMessage = { type: string; room?: string; initiator?: boolean; data?: Signal; message?: string };
+type ServerMessage = { type: string; room?: string; initiator?: boolean; data?: Signal; message?: string; challenge?: string };
 type Control = { type: string; id?: string } & Record<string, unknown>;
 type Outbound = { meta: FileMeta; file: File; started: boolean; index: number; acked?: number; waitingFor?: number };
 type QueueStage = 'queued' | 'hashing' | 'offered' | 'sending' | 'awaiting' | 'verified' | 'rejected' | 'failed';
@@ -43,6 +43,18 @@ function validateSignalUrl(): string | null {
 
 function App() {
   const [view, setView] = useState<'transfer' | 'vault'>('transfer');
+  const [tapState,setTapState]=useState<'off'|'arming'|'armed'|'match'|'confirmed'>('off');
+  const [challenge,setChallenge]=useState('');
+  const [peerName,setPeerName]=useState('');
+  const [localName,setLocalName]=useState(()=>/Android/i.test(navigator.userAgent)?'Android':/iPhone|iPad/i.test(navigator.userAgent)?'iPhone / iPad':/Mac/i.test(navigator.userAgent)?'Mac':/Windows/i.test(navigator.userAgent)?'Windows':'This device');
+  const [clipboardText,setClipboardText]=useState('');
+  const [peerText,setPeerText]=useState('');
+  const tapEnabled=useRef(false);
+  const tapDeadline=useRef<ReturnType<typeof setTimeout>|null>(null);
+  const lastMotion=useRef(0);
+  const motionBaseline=useRef<number|null>(null);
+  const nameRef=useRef(localName);
+  nameRef.current=localName;
   const [room, setRoom] = useState('');
   const [input, setInput] = useState('');
   const [status, setStatus] = useState<Status>('idle');
@@ -73,6 +85,9 @@ function App() {
   const peerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   function clearTimers() {
+    if(tapDeadline.current)clearTimeout(tapDeadline.current);
+    tapDeadline.current=null;
+    tapEnabled.current=false;
     if (connectionTimer.current) clearTimeout(connectionTimer.current);
     if (peerTimer.current) clearTimeout(peerTimer.current);
     connectionTimer.current = null;
@@ -111,6 +126,7 @@ function App() {
     setProgress(0);
   }
   function cleanup() {
+    setTapState('off');setChallenge('');setPeerName('');setPeerText('');
     clearTimers();
     resetTransfer();
     dc.current?.close();
@@ -262,6 +278,8 @@ function App() {
     }
   }
   function handleControl(message: Control) {
+    if(message.type==='hello' && typeof message.name==='string'){setPeerName(message.name.replace(/[\u0000-\u001f\u007f]/g,'').slice(0,40)||'Connected device');return;}
+    if(message.type==='clipboard' && typeof message.text==='string' && message.text.length<=2000){setPeerText(message.text);return;}
     if (message.type === 'meta') {
       const meta = parseMeta(message);
       if (!meta) { setError('Rejected invalid file metadata'); return; }
@@ -336,6 +354,8 @@ function App() {
       if (peerTimer.current) clearTimeout(peerTimer.current);
       peerTimer.current = null;
       setStatus('connected');
+      setTapState('off');
+      channel.send(JSON.stringify({type:'hello',name:nameRef.current}));
       setError('');
     };
     channel.onclose = () => {
@@ -346,13 +366,13 @@ function App() {
     channel.onerror = () => setError('Data channel error');
     channel.onmessage = e => {
       if (typeof e.data === 'string') {
-        if (e.data.length > 4096) return;
+        if (e.data.length > 16000) return;
         try { const parsed: unknown = JSON.parse(e.data); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) handleControl(parsed as Control); }
         catch { setError('Ignored invalid control message'); }
       } else if (e.data instanceof ArrayBuffer) handleBinary(e.data);
     };
   }
-  function start(mode: 'create' | 'join', code?: string) {
+  function start(mode: 'create' | 'join' | 'tap', code?: string) {
     const configError = validateSignalUrl();
     if (configError) { setError(configError); setStatus('idle'); return; }
     if (mode === 'join' && (!code || !isValidCode(code))) { setError('Enter a valid 12-character pairing code.'); return; }
@@ -363,6 +383,7 @@ function App() {
     setRoom('');
     setError('');
     setStatus('connecting');
+    if(mode==='tap')setTapState('arming');
     if (mode === 'join') setRoom(code!);
     let socket: WebSocket;
     try { socket = new WebSocket(SIGNAL_URL); }
@@ -378,7 +399,7 @@ function App() {
     socket.onopen = () => {
       if (connectionTimer.current) clearTimeout(connectionTimer.current);
       connectionTimer.current = null;
-      socket.send(JSON.stringify(mode === 'create' ? { type: 'create' } : { type: 'join', room: code }));
+      socket.send(JSON.stringify(mode === 'tap' ? {type:'tap-arm'} : mode === 'create' ? { type: 'create' } : { type: 'join', room: code }));
     };
     socket.onerror = () => { if (socket === ws.current) setError('Cannot reach signaling server. Verify your server URL and network.'); };
     socket.onclose = () => {
@@ -393,13 +414,25 @@ function App() {
       let message: ServerMessage;
       try { message = JSON.parse(e.data); } catch { return; }
       try {
-        if (message.type === 'error') {
+        if(message.type==='tap-armed'){
+          setTapState('armed');setStatus('waiting');tapEnabled.current=true;motionBaseline.current=null;lastMotion.current=0;
+          tapDeadline.current=setTimeout(()=>{if(ws.current===socket){cleanup();setStatus('idle');setError('DropTap timed out. Try again or use QR pairing.');}},30000);
+        }else if(message.type==='tap-match' && message.challenge){
+          tapEnabled.current=false;if(tapDeadline.current)clearTimeout(tapDeadline.current);
+          setChallenge(message.challenge);setTapState('match');
+          tapDeadline.current=setTimeout(()=>{if(ws.current===socket){cleanup();setStatus('idle');setError('DropTap confirmation expired.');}},26000);
+        }else if(message.type==='tap-cancelled'){
+          cleanup();setStatus('idle');setError('DropTap cancelled or expired.');
+        }else if (message.type === 'error') {
           setError(message.message || 'Server error');
           setStatus(current => current === 'connected' ? current : 'idle');
         } else if (message.type === 'room-created' && message.room && isValidCode(message.room)) {
+          if(tapDeadline.current)clearTimeout(tapDeadline.current);setTapState('off');
           setRoom(message.room);
           setStatus('waiting');
         } else if (message.type === 'joined') {
+          if(tapDeadline.current)clearTimeout(tapDeadline.current);setTapState('off');
+          if(message.room && isValidCode(message.room))setRoom(message.room);
           setStatus('waiting');
         } else if (message.type === 'room-expired' || message.type === 'host-left') {
           cleanup();
@@ -413,6 +446,7 @@ function App() {
           dc.current = null;
           pc.current = null;
           resetTransfer();
+          setPeerName('');setPeerText('');
           setStatus('waiting');
           setError('Other device disconnected. You can wait for another device.');
         } else if (message.type === 'peer-ready') {
@@ -452,6 +486,33 @@ function App() {
         setError('Connection negotiation failed. Try a fresh room.');
       }
     };
+  }
+  useEffect(()=>{
+    function motion(e:DeviceMotionEvent){
+      if(!tapEnabled.current)return;
+      const a=e.accelerationIncludingGravity;
+      if(!a||a.x===null||a.y===null||a.z===null)return;
+      const magnitude=Math.hypot(a.x,a.y,a.z);
+      const previous=motionBaseline.current;motionBaseline.current=magnitude;
+      if(previous!==null && Math.abs(magnitude-previous)>3 && Date.now()-lastMotion.current>900){
+        lastMotion.current=Date.now();
+        if(ws.current?.readyState===WebSocket.OPEN)ws.current.send(JSON.stringify({type:'tap-pulse'}));
+      }
+    }
+    window.addEventListener('devicemotion',motion);
+    return()=>window.removeEventListener('devicemotion',motion);
+  },[]);
+  async function beginTap(){
+    if(!('DeviceMotionEvent' in window)){setError('Motion sensors are unavailable. Use QR pairing.');return;}
+    try{
+      const motion=DeviceMotionEvent as typeof DeviceMotionEvent & {requestPermission?:()=>Promise<string>};
+      if(motion.requestPermission && await motion.requestPermission()!=='granted'){setError('Motion permission denied. Use QR pairing.');return;}
+      start('tap');
+    }catch{setError('Motion permission unavailable. Use QR pairing.');}
+  }
+  function confirmPhysicalTap(){
+    if(tapState!=='match'||!challenge)return;
+    ws.current?.send(JSON.stringify({type:'tap-confirm',challenge}));setTapState('confirmed');
   }
   function leave() {
     cleanup();
@@ -595,13 +656,22 @@ function App() {
 
   return <div className="app">
     <header className="top">
-      <a className="brand" href="/" aria-label="Dropmess home"><span className="brandmark"><Link2 size={24}/></span>dropmess<span className="version">BETA / 0.5</span></a>
+      <a className="brand" href="/" aria-label="DropMesh home"><span className="brandmark"><Link2 size={24}/></span>DropMesh<span className="version">PREVIEW</span></a>
       <nav aria-label="Workspace"><button className={view==='transfer'?'nav-active':''} onClick={()=>setView('transfer')}>Transfers</button><button className={view==='vault'?'nav-active':''} onClick={()=>setView('vault')}>Private vault</button></nav>
     </header>
     <main>
       <section className="intro"><div><div className="eyebrow">PERSONAL WORKSPACE</div><h1>{view==='transfer'?'Move files. Not friction.':'Your private collection.'}</h1><p>{view==='transfer'?'Original-quality files between devices, without uploading them to our server.':'Encrypted media stored on this browser. Unlock with your passphrase.'}</p></div><span className="trust"><ShieldCheck size={17}/> Privacy by design</span></section>
       {view==='vault' && <Vault received={receivedFiles}/>}
       <div hidden={view!=='transfer'}>
+      <section className="device-radar" aria-label="Device network">
+        <div className="radar-head"><div><span className="eyebrow">DEVICE NETWORK</span><h2>Nearby & connected</h2><p>Connect by room, QR or experimental DropTap. Only paired devices appear here.</p></div><Radio size={25}/></div>
+        <div className="radar-field"><div className="radar-ring ring-one"/><div className="radar-ring ring-two"/><div className="radar-ring ring-three"/>
+          <div className="radar-self"><Monitor size={28}/><span>This device</span></div>
+          {status==='connected'&&<button className="radar-peer" onClick={()=>fileInput.current?.click()} title="Select files for this connected device"><Smartphone size={28}/><span>{peerName||'Connected peer'}</span><small>Tap to share</small></button>}
+        </div>
+        <div className="radar-actions"><label>Device name <input maxLength={40} value={localName} onChange={e=>{setLocalName(e.target.value);if(status==='connected')sendControl({type:'hello',name:e.target.value});}}/></label><button disabled={status!=='idle'} onClick={()=>void beginTap()}><Radio size={17}/> DropTap (experimental)</button></div>
+        {tapState!=='off'&&<div className="tap-box" role="status">{tapState==='arming'?'Connecting to pairing service…':tapState==='armed'?'On both phones, enable DropTap and gently touch them together. Matching is experimental.':<><strong>Compare this code on both screens: {challenge}</strong><p>Only confirm if you recognize the other device and the codes match. This is not cryptographic identity verification.</p><button disabled={tapState==='confirmed'} onClick={confirmPhysicalTap}>{tapState==='confirmed'?'Waiting for other device…':'Codes match — connect'}</button></>}<button onClick={leave}>Cancel</button></div>}
+      </section>
       <section className="desk" id="transfer-desk" aria-label="Transfer desk">
         <div className="desk-heading">
           <div><span className="micro-label"> DEVICE WORKSPACE</span><h2>Transfer workspace</h2></div>
@@ -665,6 +735,7 @@ function App() {
             {status !== 'connected' && <p className="file-hint">Connect a device to begin your transfer.</p>}
           </section>
         </div>
+        {status==='connected'&&<section className="notice clipboard-panel"><h3><Clipboard size={19}/> Universal clipboard</h3><p>Send text or a link to your connected peer. Nothing is copied automatically.</p><textarea aria-label="Text to share" maxLength={2000} value={clipboardText} onChange={e=>setClipboardText(e.target.value)}/><button disabled={!clipboardText.trim()} onClick={()=>sendControl({type:'clipboard',text:clipboardText})}>Send text</button>{peerText&&<div className="peer-text"><p>{peerText}</p><button onClick={()=>void navigator.clipboard.writeText(peerText).catch(()=>setError('Copy failed; select and copy the text manually.'))}>Copy received text</button></div>}</section>}
         {incoming && <section className="notice incoming" role="status"><div className="notice-icon"><FileUp size={25}/></div><div className="notice-copy"><span className="micro-label">Incoming transfer</span><strong>{incoming.name}</strong><p>{humanSize(incoming.size)} · Sender-provided digest: {incoming.sha256.slice(0, 16)}…</p></div><div className="notice-actions"><button className="accept" onClick={approve}><Check size={18}/> ACCEPT</button><button className="decline" aria-label="Decline file" onClick={decline}><X size={19}/></button></div></section>}
         {transfer && <section className={'notice progress ' + (transfer === 'complete' ? 'is-complete' : '')} role="status" aria-live="polite">
           <div className="progressHead"><div><span className="micro-label">{transfer === 'complete' ? 'TRANSFER COMPLETE' : 'TRANSFER STATUS'}</span><strong>{transferLabels[transfer]}</strong></div><span className="progressNum">{progress}%</span></div>
