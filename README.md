@@ -103,3 +103,6 @@ Compatible peers advertise disk-block receiving in their hello message; small fi
 
 ## Personal Device Space (prototype)
 Generate a 256-bit permanent key and copy it before hosting. The rendezvous server receives a domain-separated SHA-256 identifier, never the raw key. Both peers authenticate using role-specific HMAC proofs bound to their WebRTC DTLS fingerprints before processing controls. Host explicitly selects up to 50 files for an in-memory catalog; guest can request one file through the existing verified transfer engine. Host must remain online and the updated signaling server is required. This is NOT cloud storage, a remotely exposed filesystem, a persistent trusted-device enrollment system or a security-audited protocol. Catalog is cleared when the host leaves. No paid services provisioned.
+
+## DropCam
+Separate peer-to-peer video connection negotiated over the already connected data channel. Sender requests camera sharing, receiver accepts, sender's browser prompts for camera permission. Video only; no audio/recording. Camera tracks stop on session end/unmount. ICE gathering is bounded; STUN-only connectivity, mobile permissions and actual video streaming require real-device validation.

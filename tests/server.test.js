@@ -163,3 +163,5 @@ test('server rejects oversized SDP, rather than forwarding it', async t => {
 });
 
 test('short codes are protected by an IP join-attempt budget',async t=>{const {url}=await setup(t);const guest=await connect(url);for(let i=0;i<16;i++){const err=next(guest,'error');guest.send(JSON.stringify({type:'join',room:'AAAAAAAA'}));const m=await err;if(i===15)assert.match(m.message,/too many join attempts/i);else assert.match(m.message,/unavailable/i)}});
+
+test('personal space accepts only explicit valid route identifiers and connects the matching host',async t=>{const {url}=await setup(t);const host=await connect(url),guest=await connect(url);let hosted=next(host,'space-hosted');host.send(JSON.stringify({type:'space-host',space:'a'.repeat(64)}));await hosted;const wrong=next(guest,'error');guest.send(JSON.stringify({type:'space-join',space:'b'.repeat(64)}));assert.match((await wrong).message,/offline/i);const hr=next(host,'peer-ready'),gr=next(guest,'peer-ready'),joined=next(guest,'space-joined');guest.send(JSON.stringify({type:'space-join',space:'a'.repeat(64)}));await joined;assert.equal((await hr).initiator,true);assert.equal((await gr).initiator,false);});

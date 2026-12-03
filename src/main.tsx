@@ -13,6 +13,7 @@ import {
 } from './lib/protocol';
 import { DiskSink } from './lib/disk';
 import { Vault } from './Vault';
+import { CameraLink } from './CameraLink';
 import { makeSpaceKey, validSpaceKey, spaceId, spaceProof, equalProof } from './lib/space';
 import './style.css';
 
@@ -54,8 +55,9 @@ function App() {
   const [spaceMode,setSpaceMode]=useState<'host'|'guest'|''>('');
   const [spaceVerified,setSpaceVerified]=useState(false);
   const [catalog,setCatalog]=useState<{id:string;name:string;size:number}[]>([]);
-  const spaceAuth=useRef<{key:string;role:'host'|'guest';verified:boolean;pending?:string;checking?:boolean}|null>(null);
+  const spaceAuth=useRef<{key:string;role:'host'|'guest';verified:boolean;pending?:string;checking?:boolean;sent?:boolean;remoteReady?:boolean;announced?:boolean}|null>(null);
   const hostFiles=useRef(new Map<string,File>());
+  const cameraHandler=useRef<((message:Record<string,unknown>)=>void)|null>(null);
   const spacePicker=useRef<HTMLInputElement|null>(null);
   const [hostCount,setHostCount]=useState(0);
   const [tapState,setTapState]=useState<'off'|'arming'|'armed'|'match'|'confirmed'>('off');
@@ -318,26 +320,34 @@ function App() {
   function publishCatalog(){
     sendControl({type:'space-list',items:[...hostFiles.current].map(([id,f])=>({id,name:sanitizeFileName(f.name).slice(0,80),size:f.size}))});
   }
+  function announceSpace(){
+    const auth=spaceAuth.current;
+    if(!auth?.verified||!auth.remoteReady||auth.announced)return;
+    auth.announced=true;
+    sendControl({type:'hello',name:nameRef.current,diskBlocks:!!navigator.storage?.getDirectory});
+    if(auth.role==='host')publishCatalog();
+    setSpaceVerified(true);setStatus('connected');setError('');
+  }
   async function verifySpace(message:string){
     const auth=spaceAuth.current,peer=pc.current,channel=dc.current;
     if(!auth||auth.verified||auth.checking||!peer||!channel)return;
-    if(!peer.localDescription||!peer.remoteDescription){auth.pending=message;return;}
+    if(!auth.sent||!peer.localDescription||!peer.remoteDescription){auth.pending=message;return;}
     auth.checking=true;
     try{
       const expected=await spaceProof(auth.key,peer.localDescription.sdp,peer.remoteDescription.sdp,auth.role==='host'?'guest':'host');
       if(spaceAuth.current!==auth||dc.current!==channel)return;
       if(!equalProof(expected,message))throw Error('Personal key verification failed');
-      auth.verified=true;setSpaceVerified(true);setStatus('connected');setError('');
-      sendControl({type:'hello',name:nameRef.current,diskBlocks:!!navigator.storage?.getDirectory});
-      if(auth.role==='host')publishCatalog();
+      auth.verified=true;sendControl({type:'space-ready'});announceSpace();
     }catch(e){if(spaceAuth.current===auth){setError(e instanceof Error?e.message:'Personal space verification failed');channel.close();}}
     finally{auth.checking=false;}
   }
   function handleControl(message: Control) {
+    if(message.type==='space-ready'&&spaceAuth.current){spaceAuth.current.remoteReady=true;announceSpace();return;}
     if(spaceAuth.current && !spaceAuth.current.verified){
       if(message.type==='space-proof'&&typeof message.proof==='string')void verifySpace(message.proof);
       return;
     }
+    if(typeof message.type==='string'&&message.type.startsWith('camera-')){cameraHandler.current?.(message);return;}
     if(message.type==='space-list'&&spaceAuth.current?.role==='guest'&&Array.isArray(message.items)){
       const items=message.items.slice(0,50).filter(x=>x&&typeof x==='object'&&typeof x.id==='string'&&/^[0-9a-f-]{36}$/.test(x.id)&&typeof x.name==='string'&&x.name.length<=80&&Number.isSafeInteger(x.size)&&x.size>=0);
       setCatalog(items);return;
@@ -435,9 +445,9 @@ function App() {
           if(!peer?.localDescription||!peer.remoteDescription)throw Error('Missing peer fingerprint');
           const proof=await spaceProof(auth.key,peer.localDescription.sdp,peer.remoteDescription.sdp,auth.role);
           if(spaceAuth.current!==auth||dc.current!==channel||channel.readyState!=='open')return;
-          channel.send(JSON.stringify({type:'space-proof',proof}));
+          channel.send(JSON.stringify({type:'space-proof',proof}));auth.sent=true;
           if(auth.pending)void verifySpace(auth.pending);
-          if(!auth.verified)peerTimer.current=setTimeout(()=>{if(spaceAuth.current===auth&&!auth.verified){setError('Personal key verification timed out');channel.close();setStatus('disconnected');}},15000);
+          if(!auth.announced)peerTimer.current=setTimeout(()=>{if(spaceAuth.current===auth&&!auth.announced){setError('Personal key verification timed out');channel.close();setStatus('disconnected');}},15000);
         }catch{setError('Could not authenticate personal device');channel.close();}
         return;
       }
@@ -448,7 +458,7 @@ function App() {
     channel.onclose = () => {
       if (channel !== dc.current) return;
       resetTransfer();
-      peerDisk.current=false;sessionConsentRef.current=false;setSessionConsent(false);if(spaceAuth.current){spaceAuth.current.verified=false;setSpaceVerified(false);setCatalog([]);}
+      peerDisk.current=false;sessionConsentRef.current=false;setSessionConsent(false);if(spaceAuth.current){Object.assign(spaceAuth.current,{verified:false,sent:false,remoteReady:false,announced:false,pending:undefined,checking:false});setSpaceVerified(false);setCatalog([]);}
       setStatus(s => s === 'connected' ? 'disconnected' : s);
     };
     channel.onerror = () => setError('Data channel error');
@@ -538,7 +548,7 @@ function App() {
           pc.current = null;
           resetTransfer();
           setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
-          if(spaceAuth.current){spaceAuth.current.verified=false;spaceAuth.current.pending=undefined;setSpaceVerified(false);setCatalog([]);}
+          if(spaceAuth.current){Object.assign(spaceAuth.current,{verified:false,sent:false,remoteReady:false,announced:false,pending:undefined,checking:false});setSpaceVerified(false);setCatalog([]);}
           setStatus('waiting');
           setError('Other device disconnected. You can wait for another device.');
         } else if (message.type === 'peer-ready') {
@@ -775,7 +785,7 @@ function App() {
       </a>
       <nav className="topright" aria-label="Main navigation">
         <button className={"view-tab "+(view==='transfer'?'active-tab':'')} onClick={()=>setView('transfer')}>Transfers</button><button className={"view-tab "+(view==='vault'?'active-tab':'')} onClick={()=>setView('vault')}>Private gallery</button>
-        <span className="version">V0.6 <Star size={13} fill="currentColor"/></span>
+        <span className="version">V0.7 <Star size={13} fill="currentColor"/></span>
       </nav>
     </header>
 
@@ -887,6 +897,7 @@ function App() {
             {status !== 'connected' && <p className="file-hint">Connect a device to begin your transfer.</p>}
           </section>
         </div>
+        {status==='connected'&&<CameraLink handler={cameraHandler} send={sendControl}/>}
         {status==='connected'&&<section className="notice clipboard-panel"><h3>File requests & receiving</h3><p>Request photos or documents from your connected device. No remote file access is granted.</p><input aria-label="File request" className="request-input" maxLength={500} value={requestText} onChange={e=>setRequestText(e.target.value)} placeholder="e.g. Send me today's photos"/><button disabled={!requestText.trim()} onClick={()=>{sendControl({type:'file-request',text:requestText});setRequestText('')}}>Request files</button>{peerRequest&&<p><strong>Peer requests:</strong> {peerRequest} <button onClick={()=>{setPeerRequest('');fileInput.current?.click()}}>Choose files</button></p>}<label className="option-line"><input type="checkbox" checked={sessionConsent} onChange={e=>{sessionConsentRef.current=e.target.checked;setSessionConsent(e.target.checked)}}/> Accept files automatically from this connected device until disconnect</label><p>Only enable for a device you recognize. This is session consent, not permanent identity authentication.</p></section>}
         {status==='connected'&&<section className="notice clipboard-panel"><h3><Clipboard size={19}/> Universal clipboard</h3><p>Send text or a link to your connected peer. Nothing is copied automatically.</p><textarea aria-label="Text to share" maxLength={2000} value={clipboardText} onChange={e=>setClipboardText(e.target.value)}/><button disabled={!clipboardText.trim()} onClick={()=>sendControl({type:'clipboard',text:clipboardText})}>Send text</button>{peerText&&<div className="peer-text"><p>{peerText}</p><button onClick={()=>void navigator.clipboard.writeText(peerText).catch(()=>setError('Copy failed; select and copy the text manually.'))}>Copy received text</button></div>}</section>}
         {incoming && <section className="notice incoming" role="status"><div className="notice-icon"><FileUp size={25}/></div><div className="notice-copy"><span className="micro-label">Incoming transfer</span><strong>{incoming.name}</strong><p>{humanSize(incoming.size)} · Sender-provided digest: {incoming.sha256.slice(0, 16)}…</p></div><div className="notice-actions"><button className="accept" onClick={approve}><Check size={18}/> ACCEPT</button><button className="decline" aria-label="Decline file" onClick={decline}><X size={19}/></button></div></section>}
@@ -925,7 +936,7 @@ function App() {
       </section>
       </div>
     </main>
-    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.6 · PREVIEW · NO IDENTITY VERIFICATION</span></footer>
+    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.7 · PREVIEW · NO IDENTITY VERIFICATION</span></footer>
     {qrOpen && qr && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setQrOpen(false); }}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Enlarged QR pairing code"><div className="modal-header"><span>Pair your device</span><button onClick={() => setQrOpen(false)} aria-label="Close QR code"><X size={21}/></button></div><img src={qr} alt="Large QR code for pairing"/><p>Anyone with this code can attempt to join. Only share privately.</p><button className="mainbtn comic-button" onClick={() => void copyValue(pairLink, 'link')}>{copied === 'link' ? <Check size={19}/> : <Copy size={19}/>} {copied === 'link' ? 'LINK COPIED!' : 'COPY INVITE LINK'}</button></div>
     </div>}
