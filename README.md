@@ -90,3 +90,6 @@ See `SECURITY.md` for release gating.
 - **DropTap experiment:** both users opt in to a 30-second motion-sensor window, then gently touch their phones. The server matches pulses within 1.8 seconds from the same transport IP (which may represent a proxy or shared network). Both must compare the six-digit challenge and confirm. This is a heuristic, not NFC, physical proximity proof or authenticated identity; use QR if it fails. No files are sent automatically. Test on actual iOS and Android hardware before claiming functionality.
 - Text clipboard sharing is explicit, with receiver-controlled copying. Device names are user-chosen, not identity proof.
 - Persistent cross-device gallery, trusted-device cryptographic keys, free cloud storage, TURN fallback and checkpoint resume are not implemented yet. No paid infrastructure provisioned.
+
+## Fusion UI preview
+Restores the original DropMesh hero, illustrations, typography and pastel neo-brutalist identity; integrates the real connected-device radar, experimental DropTap, multi-file queue, clipboard, local encrypted vault and adaptive dark styling. The gallery remains browser-local. No paid services added. Main is unchanged.

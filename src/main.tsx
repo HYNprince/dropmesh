@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import QRCode from 'qrcode';
 import {
-  ArrowRight, AlertTriangle, Check, ChevronDown, Clock3, Copy, Download, FileUp, FolderOpen,
-  Link2, LockKeyhole, QrCode, ScanLine, Send, ShieldCheck, Smartphone, Monitor, Radio, Clipboard, X, Zap,
+  ArrowRight, ArrowDownRight, AlertTriangle, BadgeCheck, Check, CheckCircle2, ChevronDown, Clock3, Copy, Download, FileUp, FolderOpen,
+  Link2, LockKeyhole, QrCode, ScanLine, Send, ShieldCheck, Smartphone, Monitor, Radio, Clipboard, MousePointerClick, Sparkles, Star, X, Zap,
 } from 'lucide-react';
 import {
   CHUNK_SIZE, MAX_BUFFERED, MAX_BATCH_BYTES, MAX_BATCH_FILES, ROOM_LENGTH, codeFromHash,
@@ -654,19 +654,50 @@ function App() {
     return () => window.removeEventListener('keydown', closeOnEscape);
   }, [qrOpen]);
 
-  return <div className="app">
+  return <div className="app comic-app">
+    <div className="page-confetti" aria-hidden="true"><i/><i/><i/><i/><i/><i/></div>
     <header className="top">
-      <a className="brand" href="/" aria-label="DropMesh home"><span className="brandmark"><Link2 size={24}/></span>DropMesh<span className="version">PREVIEW</span></a>
-      <nav aria-label="Workspace"><button className={view==='transfer'?'nav-active':''} onClick={()=>setView('transfer')}>Transfers</button><button className={view==='vault'?'nav-active':''} onClick={()=>setView('vault')}>Private vault</button></nav>
+      <a className="brand" href="/" aria-label="DropMesh home">
+        <span className="brandmark"><Link2 size={27} strokeWidth={3}/></span>
+        <span className="wordmark">drop<span>mesh</span><small>PEER TO PEER · ZERO FLUFF</small></span>
+      </a>
+      <nav className="topright" aria-label="Main navigation">
+        <button className={"view-tab "+(view==='transfer'?'active-tab':'')} onClick={()=>setView('transfer')}>Transfers</button><button className={"view-tab "+(view==='vault'?'active-tab':'')} onClick={()=>setView('vault')}>Private gallery</button>
+        <span className="version">V0.5 <Star size={13} fill="currentColor"/></span>
+      </nav>
     </header>
+
     <main>
-      <section className="intro"><div><div className="eyebrow">PERSONAL WORKSPACE</div><h1>{view==='transfer'?'Move files. Not friction.':'Your private collection.'}</h1><p>{view==='transfer'?'Original-quality files between devices, without uploading them to our server.':'Encrypted media stored on this browser. Unlock with your passphrase.'}</p></div><span className="trust"><ShieldCheck size={17}/> Privacy by design</span></section>
-      {view==='vault' && <Vault received={receivedFiles}/>}
+      {view==='vault' && <section className="vault-workspace"><span className="eyebrow">PRIVATE MEDIA</span><h1>Your private gallery.</h1><Vault received={receivedFiles}/></section>}
       <div hidden={view!=='transfer'}>
+      <section className="hero" aria-labelledby="hero-title">
+        <div className="hero-copy">
+          <span className="eyebrow"><Zap size={15} fill="currentColor"/> YOUR CROSS-DEVICE WORKSPACE <Sparkles size={15}/></span>
+          <h1 id="hero-title">YOUR FILES.<br/><span className="title-outline">YOUR RULES.</span><span className="hero-period">✦</span></h1>
+          <p>Move original-quality photos, videos and files between devices. Pair with a QR code or try DropTap. No account required.</p>
+          <div className="hero-actions">
+            <a className="hero-cta" href="#transfer-desk">START SHARING <ArrowDownRight size={19} strokeWidth={3}/></a>
+            <span className="hero-side"><ShieldCheck size={19}/> Integrity verified</span>
+          </div>
+          <div className="scribble" aria-hidden="true">DIRECT TRANSFER <span>↗</span></div>
+        </div>
+        <div className="hero-art" aria-hidden="true">
+          <div className="art-spark one">✦</div><div className="art-spark two">✳</div>
+          <span className="comic-bubble bubble-up">4K! <i>⚡</i></span>
+          <div className="art-device laptop"><div className="laptop-bar"><b/><b/><b/></div><div className="laptop-inner"><FolderOpen size={54} strokeWidth={2.3}/><span>ORIGINAL QUALITY</span></div></div>
+          <div className="art-trail"><span>•</span><span>•</span><span>•</span><span>➜</span></div>
+          <div className="art-device phone"><span className="phone-notch"/><div className="phone-inner"><CheckCircle2 size={44} strokeWidth={2.8}/><span>GOT IT!</span></div><span className="phone-home"/></div>
+          <span className="comic-bubble bubble-down">DROP!</span>
+          <div className="art-sticker">1 GiB<small>TRANSFER PILOT</small></div>
+        </div>
+      </section>
+
+      <div className="comic-ticker" aria-hidden="true"><span>✳ SCAN IT</span><span>✦ SEND IT</span><span>★ VERIFY IT</span><span>✳ NO SIGN-UP</span><span>✦ SCAN IT</span><span>★ SEND IT</span></div>
+
       <section className="device-radar" aria-label="Device network">
-        <div className="radar-head"><div><span className="eyebrow">DEVICE NETWORK</span><h2>Nearby & connected</h2><p>Connect by room, QR or experimental DropTap. Only paired devices appear here.</p></div><Radio size={25}/></div>
+        <div className="radar-head"><div><span className="micro-label">YOUR DEVICE NETWORK</span><h2>Connect your devices.</h2><p>Choose QR, room code or experimental DropTap. Connected devices appear here.</p></div><Radio size={28}/></div>
         <div className="radar-field"><div className="radar-ring ring-one"/><div className="radar-ring ring-two"/><div className="radar-ring ring-three"/>
-          <div className="radar-self"><Monitor size={28}/><span>This device</span></div>
+          <div className="radar-self">{/Android|iPhone|iPad/i.test(navigator.userAgent)?<Smartphone size={28}/>:<Monitor size={28}/>}<span>{localName||"This device"}</span></div>
           {status==='connected'&&<button className="radar-peer" onClick={()=>fileInput.current?.click()} title="Select files for this connected device"><Smartphone size={28}/><span>{peerName||'Connected peer'}</span><small>Tap to share</small></button>}
         </div>
         <div className="radar-actions"><label>Device name <input maxLength={40} value={localName} onChange={e=>{setLocalName(e.target.value);if(status==='connected')sendControl({type:'hello',name:e.target.value});}}/></label><button disabled={status!=='idle'} onClick={()=>void beginTap()}><Radio size={17}/> DropTap (experimental)</button></div>
@@ -674,12 +705,12 @@ function App() {
       </section>
       <section className="desk" id="transfer-desk" aria-label="Transfer desk">
         <div className="desk-heading">
-          <div><span className="micro-label"> DEVICE WORKSPACE</span><h2>Transfer workspace</h2></div>
+          <div><span className="micro-label">YOUR TRANSFER WORKSPACE</span><h2>Make a <em>drop.</em></h2></div>
           <div className={'desk-state ' + (status === 'connected' ? 'desk-state-live' : '')}><span className="statusdot"/>{status === 'connected' ? 'PEER CONNECTED' : status === 'idle' ? 'AWAITING CONNECTION' : statusLabels[status].toUpperCase()}</div>
         </div>
         <div className="workspace">
           <section className="panel primary" aria-label="Connect devices">
-            <div className="panel-topline"><span className="num">01 / CONNECTION</span></div>
+            <div className="panel-topline"><span className="num">01 / CONNECTION</span><span className="panel-doodle">✳</span></div>
             <div className="paneltitle"><div><h3>Connect a device<span className="heading-dot">.</span></h3><p>Create a temporary room or join an existing one.</p></div><div className="icon-burst"><QrCode size={29}/></div></div>
             {status === 'idle' ? <div className="connect">
               <button className="mainbtn comic-button" onClick={() => start('create')}><span><Zap size={18} fill="currentColor"/> Create room</span><ArrowRight size={22}/></button>
@@ -703,7 +734,7 @@ function App() {
           </section>
 
           <section className="panel upload-panel" aria-label="Send a file">
-            <div className="panel-topline"><span className="num">02 / FILE SELECTION</span></div>
+            <div className="panel-topline"><span className="num">02 / FILE SELECTION</span><span className="panel-doodle">✦</span></div>
             <div className="paneltitle"><div><h3>Choose your files<span className="heading-dot">!</span></h3><p>Send up to 20 files in one batch. Each needs receiver approval.</p></div><div className="icon-burst upload-burst"><FileUp size={28}/></div></div>
             <div className={'drop ' + (dragActive ? 'drag-active ' : '') + (status === 'connected' ? 'enabled' : '')}
               onDragEnter={e => { e.preventDefault(); setDragActive(true); }}
@@ -713,11 +744,11 @@ function App() {
               onClick={() => fileInput.current?.click()} role="button" tabIndex={0}
               onKeyDown={e => {if (e.key === 'Enter' || e.key === ' ') { e.preventDefault();fileInput.current?.click(); }}}
               aria-label={selected.length ? `${selected.length} selected files, click to change` : 'Choose files to send'}>
-              <input ref={fileInput} type="file" multiple hidden onChange={e => {
+              <input ref={fileInput} type="file" multiple hidden onClick={e=>e.stopPropagation()} onChange={e => {
                 chooseFiles(Array.from(e.target.files || []));
                 e.target.value = '';
               }}/>
-              <div className="drop-illustration"><FolderOpen size={44} strokeWidth={2}/></div>
+              <div className="drop-illustration"><span className="drop-rays">✳</span><FolderOpen size={44} strokeWidth={2}/><span className="drop-plus">+</span></div>
               {selected.length ? <><strong className="filename">{selected.length} FILES SELECTED</strong><span className="drop-sub">{humanSize(selected.reduce((sum, file) => sum + file.size, 0))} · CLICK TO CHANGE</span></> : <><strong>{dragActive ? 'Release to add files' : 'Drag files here'}</strong><span className="drop-sub">or click to pick multiple files</span></>}
             </div>
             {selected.length > 0 && <div className="batch-selected" aria-label="Files ready to send">
@@ -756,9 +787,22 @@ function App() {
         {showHelp && <div className="safety-extra">WebRTC encrypts the data channel; SHA-256 detects changes relative to the hash supplied by the sender. Room codes are bearer secrets, not identity proof. There is currently no TURN relay, so some networks cannot connect. Never use this beta for sensitive files.</div>}
       </section>
 
+      <section className="features" aria-label="Features">
+        <div className="feature-card lime"><ShieldCheck size={27}/><strong>INTEGRITY CHECKED</strong><p>Small files use SHA-256; large files use verified block digests.</p><span>✦</span></div>
+        <div className="feature-card pink"><Link2 size={27}/><strong>DIRECT CHANNEL</strong><p>Files travel over the peer connection, not our app server.</p><span>✳</span></div>
+        <div className="feature-card blue"><QrCode size={27}/><strong>QUICK PAIRING</strong><p>Pair with QR, a room code or experimental DropTap.</p><span>★</span></div>
+      </section>
+
+      <section className="how" aria-label="How it works"><div className="how-head"><span className="eyebrow">HOW IT WORKS</span><h2>Three steps. <span>One connection.</span></h2></div>
+        <div className="steps">
+          <div><span className="step-tag">01</span><QrCode size={31}/><h3>SCAN THE CODE</h3><p>Open a temporary room and invite your other device.</p></div>
+          <div><span className="step-tag">02</span><MousePointerClick size={31}/><h3>SAY YES</h3><p>The receiver must approve before file data is sent.</p></div>
+          <div><span className="step-tag">03</span><BadgeCheck size={31}/><h3>CHECK THE BYTES</h3><p>Download only after the received file passes verification.</p></div>
+        </div>
+      </section>
       </div>
     </main>
-    <footer><span>dropmess / engineering preview</span><span>Encrypted transport · No verified peer identity</span></footer>
+    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.5 · PREVIEW · NO IDENTITY VERIFICATION</span></footer>
     {qrOpen && qr && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setQrOpen(false); }}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Enlarged QR pairing code"><div className="modal-header"><span>Pair your device</span><button onClick={() => setQrOpen(false)} aria-label="Close QR code"><X size={21}/></button></div><img src={qr} alt="Large QR code for pairing"/><p>Anyone with this code can attempt to join. Only share privately.</p><button className="mainbtn comic-button" onClick={() => void copyValue(pairLink, 'link')}>{copied === 'link' ? <Check size={19}/> : <Copy size={19}/>} {copied === 'link' ? 'LINK COPIED!' : 'COPY INVITE LINK'}</button></div>
     </div>}
