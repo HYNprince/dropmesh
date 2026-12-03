@@ -132,6 +132,9 @@ function App() {
   const diskFiles = useRef(new Map<string,DiskSink>());
   const batch = useRef<Batch | null>(null);
   const connectionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const signalGeneration = useRef(0);
+  const [signalNote,setSignalNote]=useState('');
   const peerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   function recordHistory(name:string,size:number,direction:string){
@@ -175,6 +178,9 @@ function App() {
     if(tapDeadline.current)clearTimeout(tapDeadline.current);
     tapDeadline.current=null;
     tapEnabled.current=false;
+    signalGeneration.current++;
+    if(retryTimer.current)clearTimeout(retryTimer.current);
+    retryTimer.current=null;
     if (connectionTimer.current) clearTimeout(connectionTimer.current);
     if (peerTimer.current) clearTimeout(peerTimer.current);
     connectionTimer.current = null;
@@ -230,7 +236,7 @@ function App() {
   }
   function resetIdentity(){trustedAuto.current=false;setTrusted(false);setDeviceIdentity(null);setPreview(null);setPreviewPending('');previewRequest.current='';}
   function cleanup() {
-    resetIdentity();spaceAuth.current=null;setSpaceMode('');setSpaceVerified(false);setCatalog([]);hostFiles.current.clear();setHostCount(0);
+    setSignalNote('');resetIdentity();spaceAuth.current=null;setSpaceMode('');setSpaceVerified(false);setCatalog([]);hostFiles.current.clear();setHostCount(0);
     peerDisk.current=false;
     setTapState('off');setChallenge('');setPeerName('');setPeerText('');setPeerRequest('');sessionConsentRef.current=false;setSessionConsent(false);
     clearTimers();
@@ -579,34 +585,43 @@ function App() {
     setStatus('connecting');
     if(mode==='tap')setTapState('arming');
     if (mode === 'join') setRoom(code!);
-    let socket: WebSocket;
-    try { socket = new WebSocket(SIGNAL_URL); }
-    catch { setStatus('idle'); setError('Invalid signaling server URL.'); return; }
-    ws.current = socket;
-    connectionTimer.current = setTimeout(() => {
-      if (ws.current === socket && socket.readyState !== WebSocket.OPEN) {
-        socket.close();
-        setStatus('idle');
-        setError('Signaling connection timed out.');
-      }
-    }, 15_000);
-    socket.onopen = () => {
-      if (connectionTimer.current) clearTimeout(connectionTimer.current);
-      connectionTimer.current = null;
-      socket.send(JSON.stringify(mode==='space-host'||mode==='space-join'?{type:mode,space:code}:mode === 'tap' ? {type:'tap-arm'} : mode === 'create' ? { type: 'create' } : { type: 'join', room: code }));
-    };
-    socket.onerror = () => { if (socket === ws.current) setError('Cannot reach signaling server. Verify your server URL and network.'); };
-    socket.onclose = () => {
-      if (socket !== ws.current) return;
-      if (connectionTimer.current) clearTimeout(connectionTimer.current);
-      connectionTimer.current = null;
-      setStatus(s => s === 'connected' ? s : 'idle');
-      setError(previous => previous || 'Signaling disconnected; restart pairing if needed.');
-    };
+    const generation=signalGeneration.current,deadline=Date.now()+95000;
+    let attempt=0;
+    function connect(){
+      if(signalGeneration.current!==generation)return;
+      attempt++;
+      setSignalNote(attempt===1?'Connecting to your existing signaling service…':'Reconnecting to your existing service (attempt '+attempt+')…');
+      let socket:WebSocket;
+      try{socket=new WebSocket(SIGNAL_URL);}catch{setSignalNote('');setStatus('idle');setError('The configured signaling URL is invalid.');return;}
+      ws.current=socket;
+      let opened=false;
+      const current=()=>signalGeneration.current===generation&&ws.current===socket;
+      connectionTimer.current=setTimeout(()=>{if(current()&&!opened)socket.close();},Math.min(40000,Math.max(1000,deadline-Date.now())));
+      socket.onopen=()=>{
+        if(!current()){socket.close();return;}
+        opened=true;setSignalNote('');
+        if(connectionTimer.current)clearTimeout(connectionTimer.current);
+        connectionTimer.current=setTimeout(()=>{if(current()){cleanup();setStatus('idle');setError('The existing server did not respond to pairing. Try ordinary room pairing; newer modes require the server upgrade.');}},15000);
+        socket.send(JSON.stringify(mode==='space-host'||mode==='space-join'?{type:mode,space:code}:mode==='tap'?{type:'tap-arm'}:mode==='create'?{type:'create'}:{type:'join',room:code}));
+      };
+      socket.onerror=()=>{if(current()&&!opened)setSignalNote('Existing signaling service is not responding yet. Retrying automatically…');};
+      socket.onclose=()=>{
+        if(!current())return;
+        if(connectionTimer.current)clearTimeout(connectionTimer.current);
+        connectionTimer.current=null;
+        if(!opened&&attempt<5&&Date.now()+3000<deadline){
+          ws.current=null;retryTimer.current=setTimeout(connect,3000);return;
+        }
+        setSignalNote('');
+        if(!opened){cleanup();setStatus('idle');setError('Existing WebSocket server is unreachable. Its address is already configured; the hosting service may be offline.');return;}
+        setStatus(s=>s==='connected'?s:'idle');
+        setError(previous=>previous||'Signaling disconnected; restart pairing if needed.');
+      };
     socket.onmessage = async e => {
       if (socket !== ws.current) return;
       let message: ServerMessage;
       try { message = JSON.parse(e.data); } catch { return; }
+      if(connectionTimer.current){clearTimeout(connectionTimer.current);connectionTimer.current=null;}
       try {
         if(message.type==='space-hosted'||message.type==='space-joined'){setStatus('waiting');}
         else if(message.type==='tap-armed'){
@@ -619,8 +634,9 @@ function App() {
         }else if(message.type==='tap-cancelled'){
           cleanup();setStatus('idle');setError('DropTap cancelled or expired.');
         }else if (message.type === 'error') {
-          setError(message.message || 'Server error');
-          setStatus(current => current === 'connected' ? current : 'idle');
+          if(dc.current?.readyState!=='open'){cleanup();setStatus('idle');}
+          const advanced=mode==='tap'||mode==='space-host'||mode==='space-join';
+          setError((message.message||'Server error')+(advanced?' — If unsupported by the existing server, use Create room or Join instead.':''));
         } else if (message.type === 'room-created' && message.room && isValidCode(message.room)) {
           if(tapDeadline.current)clearTimeout(tapDeadline.current);setTapState('off');
           setRoom(message.room);
@@ -682,6 +698,8 @@ function App() {
         setError('Connection negotiation failed. Try a fresh room.');
       }
     };
+    }
+    connect();
   }
   useEffect(()=>{
     function motion(e:DeviceMotionEvent){
@@ -948,13 +966,13 @@ function App() {
             </div> : <div className="active">
               {room && <><div className="roomlabel">YOUR SECRET ROOM CODE <span>DON'T SHARE PUBLICLY</span></div>
                 <div className="roomcode"><span>{room}</span><button aria-label="Copy pairing code" title="Copy pairing code" onClick={() => void copyValue(room, 'code')}>{copied === 'code' ? <Check size={22}/> : <Copy size={22}/>}</button></div>
-                <div className="secret-hint"><Clock3 size={15}/> New rooms expire after 5 minutes (legacy server: 10).</div></>}
+                <div className="secret-hint"><Clock3 size={15}/> {room.length===12?'Existing server: 10-minute room expiry.':'New server: 5-minute room expiry.'}</div></>}
               {room && qr && <div className="qr-pair">
                 <button className="qr-image-button" type="button" onClick={() => setQrOpen(true)} aria-label="Enlarge the pairing QR code"><img src={qr} alt="dropmess pairing QR code" width="144" height="144"/><span><ScanLine size={14}/> ENLARGE</span></button>
                 <div className="qr-instructions"><span className="qr-sticker">PAIRING QR</span><strong><Smartphone size={16}/> Add your second device</strong><p>Scan the QR to fill the code, then tap Join. For phones, you'll need a deployed HTTPS URL.</p><button className="copy-link" onClick={() => void shareInvite()}>{copied === 'link' ? <Check size={15}/> : <Copy size={15}/>} {copied === 'link' ? 'COPIED!' : 'SHARE INVITE'}</button></div>
               </div>}
               <div className={'connection ' + (status === 'connected' ? 'connected' : '')}><span className="statusdot"/><div><strong>{status === 'connected' ? 'Devices connected' : statusLabels[status]}</strong><small>{status === 'connected' ? 'Your peer-to-peer channel is ready to send.' : 'Keep this tab open while pairing.'}</small></div></div>
-              <button className="textbtn" onClick={leave}><X size={16}/> LEAVE ROOM</button>
+              {signalNote&&<p className="file-hint" role="status">{signalNote}</p>}<button className="textbtn" onClick={leave}><X size={16}/> {status==='connecting'?'CANCEL CONNECTION':'LEAVE ROOM'}</button>
             </div>}
           </section>
 
