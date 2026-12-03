@@ -57,8 +57,9 @@ function App() {
   const [shieldBusy,setShieldBusy]=useState(false);
   const [shieldNote,setShieldNote]=useState('');
   const [history,setHistory]=useState<{name:string;size:number;at:number;direction:string}[]>([]);
-  const [rememberHistory,setRememberHistory]=useState(false);
-  const rememberRef=useRef(false);
+  const [rememberHistory,setRememberHistory]=useState(()=>{try{return localStorage.getItem('dropmesh-history-enabled')==='yes'}catch{return false}});
+  const rememberRef=useRef(rememberHistory);
+  useEffect(()=>{if(rememberRef.current){try{const data=JSON.parse(localStorage.getItem('dropmesh-history-v1')||'[]');if(Array.isArray(data))setHistory(data.filter(x=>x&&typeof x.name==='string'&&typeof x.size==='number'&&typeof x.at==='number'&&['sent','received'].includes(x.direction)).slice(0,100));}catch{}}},[]);
   const [pulse,setPulse]=useState<{rtt:number|null;path:string;buffer:number}|null>(null);
   const folderInput=useRef<HTMLInputElement|null>(null);
   const [spaceKey,setSpaceKey]=useState('');
@@ -130,7 +131,7 @@ function App() {
     setHistory(prev=>{const next=[{name,size,direction,at:Date.now()},...prev].slice(0,100);try{localStorage.setItem('dropmesh-history-v1',JSON.stringify(next));}catch{}return next;});
   }
   function setHistoryEnabled(on:boolean){
-    rememberRef.current=on;setRememberHistory(on);
+    rememberRef.current=on;setRememberHistory(on);try{if(on)localStorage.setItem('dropmesh-history-enabled','yes');else localStorage.removeItem('dropmesh-history-enabled');}catch{}
     if(on){try{const data=JSON.parse(localStorage.getItem('dropmesh-history-v1')||'[]');if(Array.isArray(data))setHistory(data.filter(x=>x&&typeof x.name==='string'&&typeof x.size==='number'&&typeof x.at==='number'&&['sent','received'].includes(x.direction)).slice(0,100));}catch{}}
     else{setHistory([]);try{localStorage.removeItem('dropmesh-history-v1');}catch{}}
   }
@@ -236,7 +237,7 @@ function App() {
     const code = codeFromHash(location.hash);
     if (code) {
       setInput(code);
-      history.replaceState(null, '', location.pathname + location.search);
+      window.history.replaceState(null, '', location.pathname + location.search);
     }
     return () => {
       cancelled.current = true;
@@ -296,7 +297,7 @@ function App() {
       record.parts = [];
       inbound.current = null;
       setIncoming(null);
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(blob.type===record.meta.mime?blob:blob.slice(0,blob.size,record.meta.mime));
       downloadUrls.current.push(url);
       receivedBytes.current += blob.size;
       if (record.disk) diskFiles.current.set(record.meta.id,record.disk); else memoryBytes.current += blob.size;
@@ -952,8 +953,8 @@ function App() {
             </div>
             <div className="selection-tools media-tools"><input ref={el=>{folderInput.current=el;if(el)el.setAttribute('webkitdirectory','')}} type="file" multiple hidden onChange={e=>{chooseFiles(Array.from(e.target.files||[]));e.target.value=''}}/><button type="button" className="mini-action" disabled={uploadBusy||shieldBusy||!!batch.current} onClick={()=>folderInput.current?.click()}>+ Folder files</button><input ref={mediaInput} type="file" accept="image/*,video/*" multiple hidden onChange={e=>{chooseFiles(Array.from(e.target.files||[]));e.target.value=''}}/><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>mediaInput.current?.click()}>+ Photos & videos</button><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Any files</button></div>
             {selected.length > 0 && <div className="batch-selected" aria-label="Files ready to send">
-              {selected.map((file, index) => <div key={index}><span className="selected-file"><MediaThumb file={file}/><span>{index + 1}. {file.name}</span></span><span>{humanSize(file.size)} <button type="button" className="mini-action" disabled={uploadBusy||!!batch.current||!!inbound.current} aria-label={'Remove '+file.name} onClick={()=>setSelected(prev=>prev.filter((_,i)=>i!==index))}><X size={15}/></button></span></div>)}
-              <div className="selection-tools"><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Add more photos or videos</button><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>setSelected([])}>Clear selection</button></div>
+              {selected.map((file, index) => <div key={index}><span className="selected-file"><MediaThumb file={file}/><span>{index + 1}. {file.name}</span></span><span>{humanSize(file.size)} <button type="button" className="mini-action" disabled={uploadBusy||shieldBusy||!!batch.current||!!inbound.current} aria-label={'Remove '+file.name} onClick={()=>setSelected(prev=>prev.filter((_,i)=>i!==index))}><X size={15}/></button></span></div>)}
+              <div className="selection-tools"><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Add more photos or videos</button><button type="button" className="mini-action" disabled={uploadBusy||shieldBusy||!!batch.current} onClick={()=>setSelected([])}>Clear selection</button></div>
             </div>}
             {selected.length>0&&<div className="privacy-tools"><strong>DropShield / JPEG privacy</strong><p>Inspect JPEG metadata or remove EXIF/XMP/IPTC segments before sharing. No pixel re-encoding; orientation may change. Other formats are not inspected. Folder selection sends individual files, not directory structure.</p><button className="mini-action" disabled={shieldBusy||uploadBusy||!!batch.current} onClick={()=>void scanPrivacy(false)}>Inspect metadata</button><button className="mini-action" disabled={shieldBusy||uploadBusy||!!batch.current} onClick={()=>{if(window.confirm('Remove JPEG metadata from selected copies? Original files will not change. Orientation may change.'))void scanPrivacy(true)}}>Clean selected JPEGs</button>{shieldNote&&<p role="status">{shieldNote}</p>}</div>}
             <label className="option-line"><input type="checkbox" checked={skipDuplicates} disabled={uploadBusy||!!batch.current} onChange={e=>setSkipDuplicates(e.target.checked)}/> Skip identical files already verified in this batch</label>
