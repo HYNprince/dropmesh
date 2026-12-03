@@ -109,3 +109,6 @@ Separate peer-to-peer video connection negotiated over the already connected dat
 
 ## Transfer controls
 Sender can pause and resume on the same connected channel. Sampled throughput and ETA are estimates. Retry unfinished files after reconnecting to the same recipient; completed/duplicate batch entries are excluded. An interrupted individual file restarts, not byte-level checkpoint resume. Retry list is held in memory only. No persistent network resume is claimed.
+
+## v0.8 workflow tools
+Download verified received files as a store-only ZIP (2 GiB with supported save picker; 150 MiB memory fallback), add folder contents as individual files, opt-in local history, ICE path and round-trip diagnostics, JPEG APP1/APP13 inspection/removal without pixel re-encoding (orientation may change; not a comprehensive sanitizer), and consent-based screen sharing with an explicit capture click. Permissions-Policy now permits same-origin camera and display capture only. Original media bytes remain untouched unless users opt into JPEG cleaning. Browser testing is required. Always-online cloud storage, persistent trust enrollment, true checkpoint resume, multi-peer rooms and deployed signaling remain pending.

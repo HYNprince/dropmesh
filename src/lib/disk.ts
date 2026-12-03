@@ -13,5 +13,6 @@ export class DiskSink {
   }
   async write(parts: BlobPart[]) { if(this.closed) throw new Error('Transfer storage closed'); await this.writer.write(new Blob(parts)); }
   async finish(): Promise<File> { await this.writer.close(); this.closed=true; return this.handle.getFile(); }
+  async file(): Promise<File> { if(!this.closed)throw Error('File is not finished');return this.handle.getFile(); }
   async dispose() { if(!this.closed) { this.closed=true; await this.writer.abort().catch(()=>{}); } await this.dir.removeEntry(this.name).catch(()=>{}); }
 }

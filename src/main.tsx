@@ -12,6 +12,8 @@ import {
   type FileMeta,
 } from './lib/protocol';
 import { DiskSink } from './lib/disk';
+import {writeZip} from './lib/zip';
+import {jpegPrivacy} from './lib/shield';
 import { Vault } from './Vault';
 import { CameraLink } from './CameraLink';
 import { makeSpaceKey, validSpaceKey, spaceId, spaceProof, equalProof } from './lib/space';
@@ -51,6 +53,14 @@ function MediaThumb({file}:{file:File}){
 }
 function App() {
   const [view, setView] = useState<'transfer' | 'vault'>('transfer');
+  const [zipBusy,setZipBusy]=useState(false);
+  const [shieldBusy,setShieldBusy]=useState(false);
+  const [shieldNote,setShieldNote]=useState('');
+  const [history,setHistory]=useState<{name:string;size:number;at:number;direction:string}[]>([]);
+  const [rememberHistory,setRememberHistory]=useState(false);
+  const rememberRef=useRef(false);
+  const [pulse,setPulse]=useState<{rtt:number|null;path:string;buffer:number}|null>(null);
+  const folderInput=useRef<HTMLInputElement|null>(null);
   const [spaceKey,setSpaceKey]=useState('');
   const [spaceMode,setSpaceMode]=useState<'host'|'guest'|''>('');
   const [spaceVerified,setSpaceVerified]=useState(false);
@@ -115,6 +125,43 @@ function App() {
   const connectionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const peerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  function recordHistory(name:string,size:number,direction:string){
+    if(!rememberRef.current)return;
+    setHistory(prev=>{const next=[{name,size,direction,at:Date.now()},...prev].slice(0,100);try{localStorage.setItem('dropmesh-history-v1',JSON.stringify(next));}catch{}return next;});
+  }
+  function setHistoryEnabled(on:boolean){
+    rememberRef.current=on;setRememberHistory(on);
+    if(on){try{const data=JSON.parse(localStorage.getItem('dropmesh-history-v1')||'[]');if(Array.isArray(data))setHistory(data.filter(x=>x&&typeof x.name==='string'&&typeof x.size==='number'&&typeof x.at==='number'&&['sent','received'].includes(x.direction)).slice(0,100));}catch{}}
+    else{setHistory([]);try{localStorage.removeItem('dropmesh-history-v1');}catch{}}
+  }
+  useEffect(()=>{
+    if(status!=='connected'){setPulse(null);return;}
+    let active=true;
+    async function sample(){const p=pc.current;if(!p)return;try{const stats=await p.getStats();let pair:any;stats.forEach(r=>{if(r.type==='transport'&&r.selectedCandidatePairId)pair=stats.get(r.selectedCandidatePairId);});if(!pair)stats.forEach(r=>{if(r.type==='candidate-pair'&&r.nominated&&r.state==='succeeded')pair=r;});const a=pair&&stats.get(pair.localCandidateId),b=pair&&stats.get(pair.remoteCandidateId);const path=a?.candidateType==='relay'||b?.candidateType==='relay'?'Relayed':pair?'Direct / ICE':'Negotiating';if(active)setPulse({rtt:typeof pair?.currentRoundTripTime==='number'?Math.round(pair.currentRoundTripTime*1000):null,path,buffer:dc.current?.bufferedAmount||0});}catch{}}
+    void sample();const t=setInterval(()=>void sample(),2000);return()=>{active=false;clearInterval(t)};
+  },[status]);
+  async function downloadAll(){
+    if(zipBusy||!receivedFiles.length)return;
+    const total=receivedFiles.reduce((n,f)=>n+f.size,0);
+    if(total>2*1024**3){setError('ZIP limit is 2 GiB. Download larger files individually.');return;}
+    const picker=(window as Window&{showSaveFilePicker?:(options:unknown)=>Promise<FileSystemFileHandle>}).showSaveFilePicker;
+    let writer:FileSystemWritableFileStream|undefined;
+    setZipBusy(true);try{
+      if(picker){const handle=await picker.call(window,{suggestedName:'dropmesh-files.zip',types:[{description:'ZIP archive',accept:{'application/zip':['.zip']}}]});writer=await handle.createWritable();}
+      else if(total>150*1024**2)throw Error('This browser limits bulk ZIP downloads to 150 MiB. Use individual downloads or a supported desktop browser.');
+      const files=await Promise.all(receivedFiles.map(async f=>({name:f.name,blob:diskFiles.current.has(f.id)?await diskFiles.current.get(f.id)!.file():await(await fetch(f.url)).blob()})));
+      const parts:BlobPart[]=[];await writeZip(files,async bytes=>{if(writer)await writer.write(bytes);else parts.push(bytes);});
+      if(writer)await writer.close();else{const url=URL.createObjectURL(new Blob(parts,{type:'application/zip'}));const a=document.createElement('a');a.href=url;a.download='dropmesh-files.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);}
+    }catch(e){if(writer)await writer.abort().catch(()=>{});if(!(e instanceof Error&&e.name==='AbortError'))setError(e instanceof Error?e.message:'ZIP export failed');}finally{setZipBusy(false);}
+  }
+  async function scanPrivacy(strip:boolean){
+    if(shieldBusy||batch.current||outbound.current||inbound.current)return;
+    setShieldBusy(true);setShieldNote('');try{let count=0,unsupported=0;const next:File[]=[];
+      for(const f of selected){if(!(/image\/jpeg/i.test(f.type)||/\.jpe?g$/i.test(f.name))||f.size>25*1024**2){unsupported++;next.push(f);continue;}
+        const result=jpegPrivacy(new Uint8Array(await f.arrayBuffer()));if(result.removed)count++;next.push(strip&&result.removed?new File([result.bytes],f.name,{type:'image/jpeg',lastModified:f.lastModified}):f);}
+      if(strip)setSelected(next);setShieldNote(count+' JPEG files '+(strip?'cleaned of pre-scan APP1/APP13 segments':'contain APP1/APP13 metadata')+'. '+unsupported+' files not inspected. This is not a complete privacy guarantee.');
+    }catch(e){setShieldNote(e instanceof Error?e.message:'Could not inspect files');}finally{setShieldBusy(false);}
+  }
   function clearTimers() {
     if(tapDeadline.current)clearTimeout(tapDeadline.current);
     tapDeadline.current=null;
@@ -135,6 +182,7 @@ function App() {
     setVerifiedDigest('');
   }
   function removeReceived(file:ReceivedItem){
+    if(zipBusy)return;
     URL.revokeObjectURL(file.url);
     downloadUrls.current=downloadUrls.current.filter(url=>url!==file.url);
     receivedBytes.current=Math.max(0,receivedBytes.current-file.size);
@@ -255,6 +303,7 @@ function App() {
       setReceivedFiles(previous => [...previous, {
         id: record.meta.id, name: record.meta.name, url, sha256: actual, size: blob.size, mime: record.meta.mime, blockHash: !!record.meta.hashMode, diskBacked:!!record.disk,
       }]);
+      recordHistory(record.meta.name,record.meta.size,'received');
       setVerifiedDigest(actual);
       setTransfer('complete');
       setProgress(100);
@@ -411,6 +460,7 @@ function App() {
     } else if (message.type === 'verified' && out?.meta.id === id && out.started && out.sentBytes===out.meta.size) {
       outbound.current = null;
       markQueue(out.index, 'verified', 100);
+      recordHistory(out.meta.name,out.meta.size,'sent');
       batch.current?.done.add(out.index);setRate(null);
       batchDigests.current.add(out.meta.sha256+':'+out.meta.size);
       setVerifiedRows(prev=>[...prev,{name:out.meta.name,size:out.meta.size,digest:out.meta.sha256}]);
@@ -657,7 +707,7 @@ function App() {
     if(spaceAuth.current?.verified)publishCatalog();
   }
   function chooseFiles(files: File[]) {
-    if (batch.current || outbound.current || inbound.current) {
+    if (shieldBusy||batch.current || outbound.current || inbound.current) {
       setError('Finish the active transfer before changing the selected files.');
       return;
     }
@@ -767,7 +817,7 @@ function App() {
     receiving: 'Receiving file data', verifying: 'Verifying file integrity', awaiting: 'Waiting for receiver integrity check',
     complete: 'Integrity verified — transfer complete',
   };
-  const canOffer = status === 'connected' && selected.length > 0 && !batch.current && !outbound.current && !inbound.current && !['hashing','sending','verifying','awaiting','offered'].includes(transfer);
+  const canOffer = !shieldBusy && status === 'connected' && selected.length > 0 && !batch.current && !outbound.current && !inbound.current && !['hashing','sending','verifying','awaiting','offered'].includes(transfer);
   async function shareInvite() {
     if (!pairLink) return;
     if (navigator.share) {
@@ -806,7 +856,7 @@ function App() {
       </a>
       <nav className="topright" aria-label="Main navigation">
         <button className={"view-tab "+(view==='transfer'?'active-tab':'')} onClick={()=>setView('transfer')}>Transfers</button><button className={"view-tab "+(view==='vault'?'active-tab':'')} onClick={()=>setView('vault')}>Private gallery</button>
-        <span className="version">V0.7 <Star size={13} fill="currentColor"/></span>
+        <span className="version">V0.8 <Star size={13} fill="currentColor"/></span>
       </nav>
     </header>
 
@@ -900,11 +950,12 @@ function App() {
               <div className="drop-illustration"><span className="drop-rays">✳</span><FolderOpen size={44} strokeWidth={2}/><span className="drop-plus">+</span></div>
               {selected.length ? <><strong className="filename">{selected.length} FILES SELECTED</strong><span className="drop-sub">{humanSize(selected.reduce((sum, file) => sum + file.size, 0))} · CLICK TO ADD MORE</span></> : <><strong>{dragActive ? 'Release to add files' : 'Drag files here'}</strong><span className="drop-sub">or click to pick multiple files</span></>}
             </div>
-            <div className="selection-tools media-tools"><input ref={mediaInput} type="file" accept="image/*,video/*" multiple hidden onChange={e=>{chooseFiles(Array.from(e.target.files||[]));e.target.value=''}}/><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>mediaInput.current?.click()}>+ Photos & videos</button><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Any files</button></div>
+            <div className="selection-tools media-tools"><input ref={el=>{folderInput.current=el;if(el)el.setAttribute('webkitdirectory','')}} type="file" multiple hidden onChange={e=>{chooseFiles(Array.from(e.target.files||[]));e.target.value=''}}/><button type="button" className="mini-action" disabled={uploadBusy||shieldBusy||!!batch.current} onClick={()=>folderInput.current?.click()}>+ Folder files</button><input ref={mediaInput} type="file" accept="image/*,video/*" multiple hidden onChange={e=>{chooseFiles(Array.from(e.target.files||[]));e.target.value=''}}/><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>mediaInput.current?.click()}>+ Photos & videos</button><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Any files</button></div>
             {selected.length > 0 && <div className="batch-selected" aria-label="Files ready to send">
               {selected.map((file, index) => <div key={index}><span className="selected-file"><MediaThumb file={file}/><span>{index + 1}. {file.name}</span></span><span>{humanSize(file.size)} <button type="button" className="mini-action" disabled={uploadBusy||!!batch.current||!!inbound.current} aria-label={'Remove '+file.name} onClick={()=>setSelected(prev=>prev.filter((_,i)=>i!==index))}><X size={15}/></button></span></div>)}
               <div className="selection-tools"><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>fileInput.current?.click()}>+ Add more photos or videos</button><button type="button" className="mini-action" disabled={uploadBusy||!!batch.current} onClick={()=>setSelected([])}>Clear selection</button></div>
             </div>}
+            {selected.length>0&&<div className="privacy-tools"><strong>DropShield / JPEG privacy</strong><p>Inspect JPEG metadata or remove EXIF/XMP/IPTC segments before sharing. No pixel re-encoding; orientation may change. Other formats are not inspected. Folder selection sends individual files, not directory structure.</p><button className="mini-action" disabled={shieldBusy||uploadBusy||!!batch.current} onClick={()=>void scanPrivacy(false)}>Inspect metadata</button><button className="mini-action" disabled={shieldBusy||uploadBusy||!!batch.current} onClick={()=>{if(window.confirm('Remove JPEG metadata from selected copies? Original files will not change. Orientation may change.'))void scanPrivacy(true)}}>Clean selected JPEGs</button>{shieldNote&&<p role="status">{shieldNote}</p>}</div>}
             <label className="option-line"><input type="checkbox" checked={skipDuplicates} disabled={uploadBusy||!!batch.current} onChange={e=>setSkipDuplicates(e.target.checked)}/> Skip identical files already verified in this batch</label>
             <div className="filebottom"><span><ShieldCheck size={17}/> Integrity digest per file</span><span>100 files · 10 GiB batch · 5 GiB/file (pilot)</span></div>
             <button className="sendbtn comic-button" onClick={offerFiles} disabled={!canOffer}><span><Send size={19}/> {uploadBusy || batch.current ? 'BATCH IN PROGRESS…' : 'Send files'}</span><ArrowRight size={21}/></button>
@@ -919,7 +970,7 @@ function App() {
             {status !== 'connected' && <p className="file-hint">Connect a device to begin your transfer.</p>}
           </section>
         </div>
-        {status==='connected'&&<CameraLink handler={cameraHandler} send={sendControl}/>}
+        {status==='connected'&&<><section className="notice clipboard-panel"><h3>DropPulse / Network diagnostics</h3><p>Path: {pulse?.path||'Measuring'} · Round-trip latency: {pulse?.rtt==null?'Unavailable':pulse.rtt+' ms'} · Queued data: {humanSize(pulse?.buffer||0)}</p><p>These are browser-reported measurements, not a Wi-Fi speed test. Some networks require a relay.</p></section><CameraLink handler={cameraHandler} send={sendControl}/></>}
         {status==='connected'&&<section className="notice clipboard-panel"><h3>File requests & receiving</h3><p>Request photos or documents from your connected device. No remote file access is granted.</p><input aria-label="File request" className="request-input" maxLength={500} value={requestText} onChange={e=>setRequestText(e.target.value)} placeholder="e.g. Send me today's photos"/><button disabled={!requestText.trim()} onClick={()=>{sendControl({type:'file-request',text:requestText});setRequestText('')}}>Request files</button>{peerRequest&&<p><strong>Peer requests:</strong> {peerRequest} <button onClick={()=>{setPeerRequest('');fileInput.current?.click()}}>Choose files</button></p>}<label className="option-line"><input type="checkbox" checked={sessionConsent} onChange={e=>{sessionConsentRef.current=e.target.checked;setSessionConsent(e.target.checked)}}/> Accept files automatically from this connected device until disconnect</label><p>Only enable for a device you recognize. This is session consent, not permanent identity authentication.</p></section>}
         {status==='connected'&&<section className="notice clipboard-panel"><h3><Clipboard size={19}/> Universal clipboard</h3><p>Send text or a link to your connected peer. Nothing is copied automatically.</p><textarea aria-label="Text to share" maxLength={2000} value={clipboardText} onChange={e=>setClipboardText(e.target.value)}/><button disabled={!clipboardText.trim()} onClick={()=>sendControl({type:'clipboard',text:clipboardText})}>Send text</button>{peerText&&<div className="peer-text"><p>{peerText}</p><button onClick={()=>void navigator.clipboard.writeText(peerText).catch(()=>setError('Copy failed; select and copy the text manually.'))}>Copy received text</button></div>}</section>}
         {incoming && <section className="notice incoming" role="status"><div className="notice-icon"><FileUp size={25}/></div><div className="notice-copy"><span className="micro-label">Incoming transfer</span><strong>{incoming.name}</strong><p>{humanSize(incoming.size)} · Sender-provided digest: {incoming.sha256.slice(0, 16)}…</p></div><div className="notice-actions"><button className="accept" onClick={approve}><Check size={18}/> ACCEPT</button><button className="decline" aria-label="Decline file" onClick={decline}><X size={19}/></button></div></section>}
@@ -932,14 +983,15 @@ function App() {
 
         </section>}
         {receivedFiles.length > 0 && <section className="batch-results received-results" aria-label="Verified received files">
-          <strong>VERIFIED DOWNLOADS — {receivedFiles.length} FILE{receivedFiles.length === 1 ? '' : 'S'}</strong>
+          <strong>VERIFIED DOWNLOADS — {receivedFiles.length} FILE{receivedFiles.length === 1 ? '' : 'S'}</strong><div className="media-tools"><button className="mini-action" disabled={zipBusy} onClick={()=>void downloadAll()}>{zipBusy?'Creating ZIP…':'Download all as ZIP'}</button></div>
           {receivedFiles.map(file => <div className="batch-row" key={file.id}>
             <span className="batch-name">{file.name} ({humanSize(file.size)}) · {file.blockHash ? 'Block digest' : 'SHA-256'}</span>
-            <span className="receive-actions"><a href={file.url} download={file.name} className="batch-download"><Download size={16}/> Download</a><button className="mini-action" onClick={()=>removeReceived(file)} title="Remove temporary copy after saving">Remove</button></span>
+            <span className="receive-actions"><a href={file.url} download={file.name} className="batch-download"><Download size={16}/> Download</a><button className="mini-action" disabled={zipBusy} onClick={()=>removeReceived(file)} title="Remove temporary copy after saving">Remove</button></span>
           </div>)}
           <p>Small files use SHA-256; large files use an ordered SHA-256 block digest. Both include a size check. Save downloads before removing temporary copies. Fallback memory-backed files: {humanSize(memoryBytes.current)} / 200 MiB.</p>
         </section>}
         {verifiedRows.length>0&&<section className="batch-results received-results"><strong>DROP SPACE / TRANSFER RECEIPT</strong><p>{verifiedRows.length} receiver-verified files · {humanSize(verifiedRows.reduce((n,f)=>n+f.size,0))} reported transferred. Confirm files are saved on your other device before manually deleting originals.</p><button className="mini-action" onClick={exportReceipt}>Export verification receipt</button></section>}
+        <section className="batch-results received-results"><strong>TRANSFER HISTORY</strong><label className="option-line"><input type="checkbox" checked={rememberHistory} onChange={e=>setHistoryEnabled(e.target.checked)}/> Keep file names, sizes and dates on this browser</label><p>Optional local history only. No file contents or secret keys are stored. Turn off to erase saved history.</p>{rememberHistory&&history.map((f,i)=><div className="batch-row" key={i}><span>{f.name} · {humanSize(f.size)}</span><span>{f.direction} · {new Date(f.at).toLocaleString()}</span></div>)}</section>
         {error && <div className="error" role="alert"><AlertTriangle size={20}/><span>{error}</span><button aria-label="Dismiss error" onClick={() => setError('')}><X size={18}/></button></div>}
         <div className="safety-line"><ShieldCheck size={17}/><span>Built for file integrity, not identity verification. Share only with someone you trust.</span><button type="button" onClick={() => setShowHelp(!showHelp)} aria-expanded={showHelp}>HOW SAFE IS IT? <ChevronDown size={15}/></button></div>
         {showHelp && <div className="safety-extra">WebRTC encrypts the data channel; SHA-256 detects changes relative to the hash supplied by the sender. Room codes are bearer secrets, not identity proof. There is currently no TURN relay, so some networks cannot connect. Never use this beta for sensitive files.</div>}
@@ -960,7 +1012,7 @@ function App() {
       </section>
       </div>
     </main>
-    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.7 · PREVIEW · NO IDENTITY VERIFICATION</span></footer>
+    <footer><span className="footer-brand">DROP<span>MESH</span> <span className="footer-star">✳</span></span><span>MADE TO MOVE FILES, NOT COLLECT THEM.</span><span>v0.8 · PREVIEW · NO IDENTITY VERIFICATION</span></footer>
     {qrOpen && qr && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setQrOpen(false); }}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Enlarged QR pairing code"><div className="modal-header"><span>Pair your device</span><button onClick={() => setQrOpen(false)} aria-label="Close QR code"><X size={21}/></button></div><img src={qr} alt="Large QR code for pairing"/><p>Anyone with this code can attempt to join. Only share privately.</p><button className="mainbtn comic-button" onClick={() => void copyValue(pairLink, 'link')}>{copied === 'link' ? <Check size={19}/> : <Copy size={19}/>} {copied === 'link' ? 'LINK COPIED!' : 'COPY INVITE LINK'}</button></div>
     </div>}

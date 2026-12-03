@@ -33,3 +33,5 @@
 .camera-panel video{display:block;width:100%;max-height:400px;object-fit:contain;background:#202033;border:2px solid #252339;border-radius:10px;margin:12px 0}.camera-panel button{margin-right:8px}
 
 .retry-box{margin-top:12px;padding:12px;border:2px solid #252339;border-radius:10px;background:#ffec76;color:#252339;font-size:12px}.retry-box p{margin:6px 0}.retry-box button{margin-right:6px}.transfer-rate{font-size:12px;font-weight:700}
+
+.privacy-tools{border:2px solid #252339;background:#fff8eb;color:#252339;border-radius:10px;padding:12px;margin-top:12px;font-size:12px}.privacy-tools p{margin:6px 0}.privacy-tools button{margin-right:6px}.received-results .media-tools{margin:10px 0}
