@@ -28,3 +28,5 @@ Username + generated secret, client-encrypted original files, cloud view/downloa
 Cloud project provisioned; production uses Supabase Edge Function registration. Live upload/delete and cross-device isolation still need end-to-end verification.
 
 Gallery UI v1.0: Create ID is the primary action, Open existing ID is the second option. All cloud uploads use the configured private Supabase storage. The old local vault remains under Advanced to preserve previously saved data. Use non-sensitive test media until end-to-end verification is complete.
+
+Dedicated photo-only and video-only multi-select pickers in Cloud Gallery and Transfers. The main transfer drop zone opens the photo picker; Any files still supports documents. Native chooser appearance depends on the OS/browser. Cloud storage encryption and limits are unchanged.
