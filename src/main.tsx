@@ -26,7 +26,7 @@ import './style.css';
 type Status = 'idle' | 'connecting' | 'waiting' | 'pairing' | 'connected' | 'disconnected';
 type Transfer = '' | 'hashing' | 'offered' | 'sending' | 'receiving' | 'verifying' | 'awaiting' | 'complete';
 type Signal = { type: 'offer' | 'answer' | 'candidate'; sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
-type ServerMessage = { type: string; room?: string; initiator?: boolean; data?: Signal; message?: string; challenge?: string };
+type ServerMessage = { type: string; room?: string; initiator?: boolean; data?: Signal; message?: string; challenge?: string; iceServers?: RTCIceServer[] };
 type Control = { type: string; id?: string } & Record<string, unknown>;
 type Outbound = { meta: FileMeta; file: File; started: boolean; index: number; acked?: number; waitingFor?: number; sentBytes?:number; waitingVerified?:boolean };
 type QueueStage = 'queued' | 'hashing' | 'offered' | 'sending' | 'awaiting' | 'verified' | 'duplicate' | 'rejected' | 'failed';
@@ -318,9 +318,9 @@ function App() {
     try{const p=parsePair(manualIn,'answer');if(p.id!==session.id||p.expires!==session.expires)throw Error('Response belongs to another invitation');await peer.setRemoteDescription({type:'answer',sdp:p.sdp});if(manualRef.current===session&&dc.current?.readyState!=='open'){setStatus('pairing');setManualIn('');setManualOut('');}}
     catch(e){setError(e instanceof Error?e.message:'Invalid response');}finally{if(manualRef.current===session)setManualBusy(false);}
   }
-  function initializePeer(): RTCPeerConnection {
+  function initializePeer(iceServers?: RTCIceServer[]): RTCPeerConnection {
     pc.current?.close();
-    const peer = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    const peer = new RTCPeerConnection({ iceServers: Array.isArray(iceServers) && iceServers.length ? iceServers : [{ urls: 'stun:stun.l.google.com:19302' }] });
     pc.current = peer;
     peer.onicecandidate = e => {
       if (e.candidate) signal({ type: 'candidate', candidate: e.candidate.toJSON() });
@@ -701,7 +701,7 @@ function App() {
           setStatus('waiting');
           setError('Other device disconnected. You can wait for another device.');
         } else if (message.type === 'peer-ready') {
-          const peer = initializePeer();
+          const peer = initializePeer(message.iceServers);
           candidates.current = [];
           if (peerTimer.current) clearTimeout(peerTimer.current);
           peerTimer.current = setTimeout(() => {
