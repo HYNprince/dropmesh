@@ -21,6 +21,7 @@ import { CameraLink } from './CameraLink';
 import { QrScanner } from './QrScanner';
 import { makeSpaceKey, validSpaceKey, spaceId, spaceProof, equalProof } from './lib/space';
 import {devicePair,signDevice,verifyDevice} from './lib/deviceIdentity';
+import { DEFAULT_ICE, loadIceServers, orderedLocalSignals } from './lib/connection';
 import './style.css';
 
 type Status = 'idle' | 'connecting' | 'waiting' | 'pairing' | 'connected' | 'disconnected';
@@ -131,6 +132,7 @@ function App() {
   const dc = useRef<RTCDataChannel | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const candidates = useRef<RTCIceCandidateInit[]>([]);
+  const localSignals = useRef(new WeakMap<RTCPeerConnection, ReturnType<typeof orderedLocalSignals<Signal>>>());
   const outbound = useRef<Outbound | null>(null);
   const inbound = useRef<Inbound | null>(null);
   const cancelled = useRef(false);
@@ -303,14 +305,14 @@ function App() {
   async function manualHost(){
     if(status!=='idle')return;cleanup();setRoom('');setError('');setManual('host');setManualBusy(true);setStatus('pairing');
     const session={id:crypto.randomUUID(),expires:Date.now()+300000,role:'host' as const};manualRef.current=session;
-    try{const peer=initializePeer();configureChannel(peer.createDataChannel('dropmesh-v2',{ordered:true}));manualExpiry(peer,session.expires);await peer.setLocalDescription(await peer.createOffer());await gatherIce(peer);if(manualRef.current!==session||pc.current!==peer)return;if(!peer.localDescription)throw Error('Could not create invitation');setManualOut(encodePair({version:1,id:session.id,expires:session.expires,type:'offer',sdp:peer.localDescription.sdp}));setStatus('waiting');}
+    try{const peer=initializePeer();await configureIce(peer);if(manualRef.current!==session||pc.current!==peer)return;configureChannel(peer.createDataChannel('dropmesh-v2',{ordered:true}));manualExpiry(peer,session.expires);await peer.setLocalDescription(await peer.createOffer());await gatherIce(peer);if(manualRef.current!==session||pc.current!==peer)return;if(!peer.localDescription)throw Error('Could not create invitation');setManualOut(encodePair({version:1,id:session.id,expires:session.expires,type:'offer',sdp:peer.localDescription.sdp}));setStatus('waiting');}
     catch(e){if(manualRef.current===session){cleanup();setStatus('idle');setError(e instanceof Error?e.message:'Direct pairing failed');}}finally{if(manualRef.current===session)setManualBusy(false);}
   }
   async function manualJoin(){
     if(status!=='idle')return;let packet:PairPacket;try{packet=parsePair(manualIn,'offer')}catch(e){setError((e as Error).message);return;}
     cleanup();setRoom('');setError('');setManual('guest');setManualBusy(true);setStatus('pairing');
     const session={id:packet.id,expires:packet.expires,role:'guest' as const};manualRef.current=session;
-    try{const peer=initializePeer();manualExpiry(peer,session.expires);await peer.setRemoteDescription({type:'offer',sdp:packet.sdp});await peer.setLocalDescription(await peer.createAnswer());await gatherIce(peer);if(manualRef.current!==session||pc.current!==peer)return;if(!peer.localDescription)throw Error('Could not create response');setManualOut(encodePair({version:1,id:session.id,expires:session.expires,type:'answer',sdp:peer.localDescription.sdp}));}
+    try{const peer=initializePeer();await configureIce(peer);if(manualRef.current!==session||pc.current!==peer)return;manualExpiry(peer,session.expires);await peer.setRemoteDescription({type:'offer',sdp:packet.sdp});await peer.setLocalDescription(await peer.createAnswer());await gatherIce(peer);if(manualRef.current!==session||pc.current!==peer)return;if(!peer.localDescription)throw Error('Could not create response');setManualOut(encodePair({version:1,id:session.id,expires:session.expires,type:'answer',sdp:peer.localDescription.sdp}));}
     catch(e){if(manualRef.current===session){cleanup();setStatus('idle');setError(e instanceof Error?e.message:'Direct pairing failed');}}finally{if(manualRef.current===session)setManualBusy(false);}
   }
   async function manualFinish(){
@@ -318,22 +320,46 @@ function App() {
     try{const p=parsePair(manualIn,'answer');if(p.id!==session.id||p.expires!==session.expires)throw Error('Response belongs to another invitation');await peer.setRemoteDescription({type:'answer',sdp:p.sdp});if(manualRef.current===session&&dc.current?.readyState!=='open'){setStatus('pairing');setManualIn('');setManualOut('');}}
     catch(e){setError(e instanceof Error?e.message:'Invalid response');}finally{if(manualRef.current===session)setManualBusy(false);}
   }
+  async function configureIce(peer: RTCPeerConnection) {
+    const iceServers = await loadIceServers(import.meta.env.VITE_ICE_CONFIG_URL);
+    if (pc.current === peer && peer.signalingState !== 'closed') peer.setConfiguration({ iceServers });
+  }
+  function publishDescription(peer: RTCPeerConnection) {
+    const description = peer.localDescription;
+    if (pc.current === peer && description && (description.type === 'offer' || description.type === 'answer')) {
+      localSignals.current.get(peer)?.description({ type: description.type, sdp: description.toJSON() });
+    }
+  }
   function initializePeer(): RTCPeerConnection {
-    pc.current?.close();
-    const peer = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    const oldPeer = pc.current, oldChannel = dc.current;
+    pc.current = null; dc.current = null;
+    oldChannel?.close(); oldPeer?.close();
+    const peer = new RTCPeerConnection({ iceServers: DEFAULT_ICE });
     pc.current = peer;
+    const ordered = orderedLocalSignals<Signal>(data => { if (pc.current === peer) signal(data); });
+    localSignals.current.set(peer, ordered);
+    let disconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    function lost() {
+      if (pc.current !== peer) return;
+      dc.current?.close();
+      setStatus('disconnected');
+      resetTransfer();
+      setError('Peer connection lost. Create a fresh room or try another network.');
+    }
     peer.onicecandidate = e => {
-      if (e.candidate) signal({ type: 'candidate', candidate: e.candidate.toJSON() });
+      if (pc.current === peer && e.candidate && !manualRef.current) ordered.candidate({ type: 'candidate', candidate: e.candidate.toJSON() });
     };
     peer.onconnectionstatechange = () => {
+      if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = undefined; }
       if (peer !== pc.current) return;
-      if (peer.connectionState === 'failed' || peer.connectionState === 'disconnected') {
-        setStatus('disconnected');
-        resetTransfer();
-        setError('Peer connection lost. Try another room or network.');
+      if (peer.connectionState === 'failed') lost();
+      else if (peer.connectionState === 'disconnected') {
+        disconnectTimer = setTimeout(() => {
+          if (peer.connectionState === 'disconnected') lost();
+        }, 12000);
       }
     };
-    peer.ondatachannel = e => configureChannel(e.channel);
+    peer.ondatachannel = e => { if (pc.current === peer) configureChannel(e.channel); else e.channel.close(); };
     return peer;
   }
   async function finishIncoming(record: Inbound) {
@@ -571,6 +597,7 @@ function App() {
     channel.binaryType = 'arraybuffer';
     channel.bufferedAmountLowThreshold = 64 * 1024;
     channel.onopen = async () => {
+      if (channel !== dc.current) return;
       if (peerTimer.current) clearTimeout(peerTimer.current);
       peerTimer.current = null;
       setTapState('off');
@@ -656,8 +683,9 @@ function App() {
         setStatus(s=>s==='connected'?s:'idle');
         setError(previous=>previous||'Signaling disconnected; restart pairing if needed.');
       };
-    socket.onmessage = async e => {
-      if (socket !== ws.current) return;
+    let messageQueue = Promise.resolve();
+    socket.onmessage = e => { messageQueue = messageQueue.then(async () => {
+      if (!current()) return;
       let message: ServerMessage;
       try { message = JSON.parse(e.data); } catch { return; }
       if(connectionTimer.current){clearTimeout(connectionTimer.current);connectionTimer.current=null;}
@@ -712,31 +740,34 @@ function App() {
             }
           }, 30_000);
           setStatus('pairing');
+          await configureIce(peer);
+          if (!current() || pc.current !== peer) return;
           if (message.initiator) {
             configureChannel(peer.createDataChannel('dropmesh-v2', { ordered: true }));
             await peer.setLocalDescription(await peer.createOffer());
-            if (peer.localDescription) signal({ type: 'offer', sdp: peer.localDescription });
+            publishDescription(peer);
           }
         } else if (message.type === 'signal' && message.data && pc.current) {
           const peer = pc.current;
           if (message.data.type === 'offer' && message.data.sdp) {
             await peer.setRemoteDescription(message.data.sdp);
+            if (!current() || pc.current !== peer) return;
             await peer.setLocalDescription(await peer.createAnswer());
-            if (peer.localDescription) signal({ type: 'answer', sdp: peer.localDescription });
+            publishDescription(peer);
           } else if (message.data.type === 'answer' && message.data.sdp) {
             await peer.setRemoteDescription(message.data.sdp);
           } else if (message.data.type === 'candidate' && message.data.candidate) {
             if (peer.remoteDescription) await peer.addIceCandidate(message.data.candidate);
             else candidates.current.push(message.data.candidate);
           }
-          if (peer.remoteDescription) {
+          if (current() && pc.current === peer && peer.remoteDescription) {
             for (const candidate of candidates.current.splice(0)) await peer.addIceCandidate(candidate);
           }
         }
       } catch {
-        setError('Connection negotiation failed. Try a fresh room.');
+        if (current()) setError('Connection negotiation failed. Try a fresh room.');
       }
-    };
+    }).catch(() => { if (current()) setError('Connection negotiation failed. Try a fresh room.'); }); };
     }
     connect();
   }
@@ -819,7 +850,7 @@ function App() {
     try {
       const sha256 = await fileDigest(file);
       if (cancelled.current || batch.current !== current || dc.current?.readyState !== 'open') return;
-      if (outbound.current || inbound.current) {setTransfer('');return;}
+      if (outbound.current || inbound.current) {return;}
       if(skipDuplicates && batchDigests.current.has(sha256+':'+file.size)){
         markQueue(index,'duplicate',0);current.done.add(index);current.next++;current.busy=false;
         setError('Skipped an identical file already verified in this batch: '+file.name);
@@ -847,6 +878,7 @@ function App() {
       }
     } finally {
       current.busy = false;
+      if (batch.current === current && !outbound.current && !inbound.current && dc.current?.readyState === 'open') queueMicrotask(()=>void offerNextFile());
     }
   }
   function offerFiles(){if(status==='connected')beginBatch(selected);}
@@ -877,7 +909,7 @@ function App() {
         const disk = await DiskSink.open();
         if(inbound.current !== record) { void disk.dispose(); return; }
         record.disk = disk;
-      } catch(err) { if(inbound.current === record) { inbound.current=null; setTransfer(''); setError(err instanceof Error?err.message:'Cannot open temporary storage'); sendControl({type:'reject',id:record.meta.id}); } return; }
+      } catch(err) { if(inbound.current === record) { inbound.current=null; setTransfer(''); setError(err instanceof Error?err.message:'Cannot open temporary storage'); sendControl({type:'reject',id:record.meta.id}); void offerNextFile(); } return; }
     }
     sendControl({ type: 'accept', id: record.meta.id });
     if (record.meta.size === 0) void finishIncoming(record);
