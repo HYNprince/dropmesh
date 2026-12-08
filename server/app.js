@@ -32,12 +32,27 @@ function isValidSignal(data) {
   return false;
 }
 
+async function cloudflareIceServers() {
+  const id = process.env.TURN_KEY_ID, secret = process.env.TURN_KEY_API_TOKEN;
+  if (!id || !secret) return undefined;
+  const response = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(id)}/credentials/generate-ice-servers`, {
+    method: 'POST', headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ttl: 3600 }), signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error('TURN credential request failed');
+  const data = await response.json();
+  if (!Array.isArray(data.iceServers) || !data.iceServers.some(x => typeof x.username === 'string' && typeof x.credential === 'string' && [].concat(x.urls || []).some(u => typeof u === 'string' && /^turns?:/.test(u)))) throw new Error('Invalid TURN response');
+  return data.iceServers;
+}
+
 export function createSignalingServer({
   allowedOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173'],
   roomTtlMs = ROOM_TTL_MS,
   maxConnectionsPerIp = 8,
   maxConnectionsPerMinute = 25,
   maxMessagesPerMinute = 240,
+  getIceServers = process.env.TURN_KEY_ID && process.env.TURN_KEY_API_TOKEN ? cloudflareIceServers : null,
+  maxTurnRoomsPerHour = 20,
 } = {}) {
   const origins = new Set(allowedOrigins.map(x => x.trim()).filter(Boolean));
   if (!origins.size) throw new Error('ALLOWED_ORIGINS cannot be empty');
@@ -61,6 +76,23 @@ export function createSignalingServer({
 
   function reply(ws, msg) {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  }
+  // Issuance cap for a small anonymous prototype, not a bandwidth/billing cap.
+  let turnWindow = { startedAt: Date.now(), count: 0 };
+  async function readyPair(host, guest, code) {
+    let hostIce, guestIce;
+    if (getIceServers) {
+      if (Date.now() - turnWindow.startedAt >= 3600000) turnWindow = { startedAt: Date.now(), count: 0 };
+      if (turnWindow.count < maxTurnRoomsPerHour) {
+        turnWindow.count++;
+        try { [hostIce, guestIce] = await Promise.all([getIceServers(), getIceServers()]); }
+        catch { console.warn('TURN unavailable; using direct ICE'); }
+      }
+    }
+    const room = rooms.get(code);
+    if (!room || room.host !== host || room.guest !== guest || host.readyState !== WebSocket.OPEN || guest.readyState !== WebSocket.OPEN) return;
+    reply(guest, { type: 'peer-ready', initiator: false, ...(guestIce ? { iceServers: guestIce } : {}) });
+    reply(host, { type: 'peer-ready', initiator: true, ...(hostIce ? { iceServers: hostIce } : {}) });
   }
   function clearTap(ws, notify = true) {
     armed.delete(ws);
@@ -105,7 +137,7 @@ export function createSignalingServer({
     rooms.set(code,{host,guest,createdAt:Date.now()});
     clients.set(host,{code,role:'host'});clients.set(guest,{code,role:'guest'});
     reply(host,{type:'room-created',room:code});reply(guest,{type:'joined',room:code});
-    reply(host,{type:'peer-ready',initiator:true});reply(guest,{type:'peer-ready',initiator:false});
+    void readyPair(host, guest, code);
   }
   function prune(room, code, notifyHost = true) {
     rooms.delete(code);
@@ -201,7 +233,7 @@ export function createSignalingServer({
         const room=rooms.get(code);
         if(!room||room.guest)return reply(ws,{type:'error',message:'Personal space is offline or busy'});
         room.guest=ws;clients.set(ws,{code,role:'guest'});
-        reply(ws,{type:'space-joined'});reply(room.host,{type:'peer-ready',initiator:true});reply(ws,{type:'peer-ready',initiator:false});return;
+        reply(ws,{type:'space-joined'});void readyPair(room.host, ws, code);return;
       }
       if (msg.type === 'create') {
         clearTap(ws);
@@ -228,8 +260,7 @@ export function createSignalingServer({
         room.guest = ws;
         clients.set(ws, { code, role: 'guest' });
         reply(ws, { type: 'joined', room: code });
-        reply(room.host, { type: 'peer-ready', initiator: true });
-        reply(room.guest, { type: 'peer-ready', initiator: false });
+        void readyPair(room.host, room.guest, code);
         return;
       }
       if (msg.type === 'signal') {

@@ -167,3 +167,27 @@ test('short codes are protected by an IP join-attempt budget',async t=>{const {u
 test('personal space accepts only explicit valid route identifiers and connects the matching host',async t=>{const {url}=await setup(t);const host=await connect(url),guest=await connect(url);let hosted=next(host,'space-hosted');host.send(JSON.stringify({type:'space-host',space:'a'.repeat(64)}));await hosted;const wrong=next(guest,'error');guest.send(JSON.stringify({type:'space-join',space:'b'.repeat(64)}));assert.match((await wrong).message,/offline/i);const hr=next(host,'peer-ready'),gr=next(guest,'peer-ready'),joined=next(guest,'space-joined');guest.send(JSON.stringify({type:'space-join',space:'a'.repeat(64)}));await joined;assert.equal((await hr).initiator,true);assert.equal((await gr).initiator,false);});
 
 test('health announces current signaling protocol',async t=>{const {url}=await setup(t);const res=await fetch(url.replace('ws:','http:').replace('/signal','/health'));assert.equal(res.status,200);assert.deepEqual(await res.json(),{status:'ok',protocol:2,roomCodeLength:8});});
+
+test('paired peers receive separate temporary ICE credentials', async t => {
+  let issued = 0;
+  const { url } = await setup(t, { getIceServers: async () => [{ urls: 'turn:relay.example:3478', username: 'user' + (++issued), credential: 'test-only' }] });
+  const host = await connect(url), guest = await connect(url);
+  const room = await createRoom(host);
+  const hr = next(host, 'peer-ready'), gr = next(guest, 'peer-ready');
+  guest.send(JSON.stringify({ type: 'join', room }));
+  const [h, g] = await Promise.all([hr, gr]);
+  assert.equal(issued, 2);
+  assert.equal(h.initiator, true);
+  assert.equal(g.initiator, false);
+  assert.notEqual(h.iceServers[0].username, g.iceServers[0].username);
+});
+test('TURN outage falls back to direct pairing', async t => {
+  const { url } = await setup(t, { getIceServers: async () => { throw new Error('test outage'); } });
+  const host = await connect(url), guest = await connect(url);
+  const room = await createRoom(host);
+  const hr = next(host, 'peer-ready'), gr = next(guest, 'peer-ready');
+  guest.send(JSON.stringify({ type: 'join', room }));
+  const [h, g] = await Promise.all([hr, gr]);
+  assert.equal(h.iceServers, undefined);
+  assert.equal(g.iceServers, undefined);
+});
